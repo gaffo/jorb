@@ -60,6 +60,10 @@ func main() {
 		for i := 0; i < 100; i++ {
 			run.AddJobWithState(JobContext{Value: i}, "process")
 		}
+		// Persist the seeded jobs before running so a crash cannot drop unstarted ones.
+		if err := ws.CheckpointSync(); err != nil {
+			log.Fatal(err)
+		}
 	}
 
 	// Execute

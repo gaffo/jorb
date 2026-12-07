@@ -1,4 +1,67 @@
-# JORB - Concentrated Computing
+# jorb: batch workflows with adaptive rate limiting and resume, on one machine
+
+[![Go Reference](https://pkg.go.dev/badge/github.com/gaffo/jorb.svg)](https://pkg.go.dev/github.com/gaffo/jorb)
+
+jorb is a Go library for running large batches of jobs through a state machine on a single machine. Each step gets its own concurrency limit, its own rate limit (fixed, or adaptive AIMD that backs off on HTTP 429), and an optional per-attempt timeout. Every job's state is checkpointed to disk, so you can Ctrl-C a run and start it again where it left off. There is no queue, broker, database, or cluster to run.
+
+Typical uses:
+
+- **Thousands of LLM API calls** (Claude, OpenAI, Gemini, a local model) that need to back off when the provider returns 429 or "overloaded", retry transient failures, and resume after a crash. See [`examples/llm_batch`](examples/llm_batch/main.go).
+- **Crawls and API syncs** that fan out (one listing call spawns a job per page or item) against rate-limited services.
+- **Fleet-wide code changes:** check out, edit, build, commit, open a review, then watch status, with a different rate limit on each step.
+
+```sh
+go get github.com/gaffo/jorb
+```
+
+## Example: rate-limited batch with retries
+
+```go
+states := []jorb.State[App, Overall, Job]{
+    {
+        TriggerState: "complete",
+        Exec:         complete,                              // your function
+        Concurrency:  32,                                    // in-flight calls
+        RateLimit:    jorb.NewAIMDRateLimiter(20, 1, 200),   // start, min, max req/s
+        Timeout:      &jorb.Timeout{Duration: time.Minute, FailState: "timed-out"},
+    },
+    {TriggerState: "done", Terminal: true},
+    {TriggerState: "timed-out", Terminal: true},
+}
+
+func complete(ctx context.Context, app App, oc Overall, jc Job) (Job, string, []jorb.KickRequest[Job], error) {
+    answer, err := app.Model.Complete(ctx, jc.Prompt)
+    if isRateLimited(err) {
+        return jc, "complete", nil, &jorb.RateLimitError{Err: err} // halve the rate, retry
+    }
+    if err != nil {
+        return jc, "complete", nil, err // record the error, retry
+    }
+    jc.Answer = answer
+    return jc, "done", nil, nil
+}
+
+store, run, _ := jorb.NewJsonSerializer[Overall, Job]("batch.state.json") // restores the last run, if any
+defer store.Close()
+p, _ := jorb.NewProcessor(App{Model: client}, states, store, &jorb.NilStatusListener{})
+p.Exec(ctx, run) // returns when every job is in a terminal state
+```
+
+The complete, runnable version (offline, with a fake model that enforces a real capacity limit) is [`examples/llm_batch/main.go`](examples/llm_batch/main.go): `go run ./examples/llm_batch`, Ctrl-C it, run it again. Smaller runnable examples are on [pkg.go.dev](https://pkg.go.dev/github.com/gaffo/jorb#pkg-examples).
+
+## When to use jorb, and when not
+
+| You need | Use |
+|---|---|
+| A big batch on one box, per-step rate limits and concurrency, resume after a crash | **jorb** |
+| A bounded group of goroutines with no persistence or rate limiting | `errgroup` or `sourcegraph/conc` |
+| Background jobs enqueued by a web app, run by workers on several machines | A durable queue: River (Postgres), Asynq (Redis) |
+| Long-lived workflows that must survive the host dying, with history and signals | Temporal |
+| A one-off script that calls one API a few hundred times | A loop and a `rate.Limiter` |
+
+jorb runs in one process and keeps the whole run in memory, checkpointed to a JSON file. It is not a distributed system, and it does not try to be: if the machine or its disk is lost, so is the run, and every job's state must fit in memory and serialize to JSON.
+
+## Why "concentrated" computing
 
 Jorb is a Concentrated (as opposed to Distributed) workflow system. Single computers are BIG and FAST these days. 
 You can do a lot with them, but there aren't many nice workflow composition systems that don't require all sorts of distributed craziness 
@@ -20,18 +83,12 @@ For instance I'm currently using it to power large sets of code changes, where I
 fork state depending on build success or failure, cut cr, send cr via email/slack/etc, check status. Many of these steps have rate limits with services or sane rate limits with the
 OS.
 
-# Quick Start
+# More examples
 
-The unit tests in processor_test.go provide a pretty good example to get started, for instance https://github.com/gaffo/jorb/blob/main/processor_test.go#L111
-
-See `examples/aimd/main.go` for a complete example using adaptive rate limiting.
-
-# Installation
-To install Jorb, use:
-
-```sh
-go get github.com/gaffo/jorb
-```
+- [`examples/llm_batch`](examples/llm_batch/main.go): LLM batch with AIMD backoff, retries, timeouts, a single writer state, and resume.
+- [`examples/aimd`](examples/aimd/main.go): adaptive rate limiting on its own.
+- [`example_test.go`](example_test.go): small runnable examples (a basic workflow, fan-out with `KickRequest`, AIMD backoff), also shown on [pkg.go.dev](https://pkg.go.dev/github.com/gaffo/jorb#pkg-examples).
+- The tests in [`processor_test.go`](processor_test.go) cover most edge cases.
 
 # Features
 
@@ -91,7 +148,7 @@ states := []jorb.State[AC, OC, JC]{
 }
 ```
 
-A nil `Timeout` (the default) disables the deadline. `NewProcessor` rejects misconfigured timeouts at construction: zero/negative `Duration`, missing `FailState`, a `FailState` that is not in the registered state set, or a `Timeout` declared on a terminal state.
+A nil `Timeout` (the default) disables the deadline. `NewProcessor` rejects misconfigured timeouts at construction: zero/negative `Duration`, missing `FailState`, or a `FailState` that is not in the registered state set. A `Timeout` on a terminal state is allowed and has no effect, so you can flip a state's `Terminal` flag without removing its timeout.
 
 Outer cancellation of the context passed to `Processor.Exec` (for example, a Ctrl-C of the host process) is **not** reclassified as a timeout. The worker only routes to `FailState` when its own deadline elapses and the parent context is still healthy; otherwise the original error propagates so callers can distinguish operator-driven shutdown from a stuck job.
 
@@ -170,7 +227,9 @@ You can use a nil one but I hook this up to a hash of progress bars per state to
 You have to have one cause I'm too lazy to deal with nil.
 
 # Persistence (JsonSerializer)
-Use `NewJsonSerializer` with a checkpoint file path and `JsonSerializerConfig{}`, pass the returned `*JsonSerializer` and `*Run` into `NewProcessor`, and call `Close()` on shutdown so the final checkpoint is written and incremental JSONL files are merged away. That gives incremental JSONL appends on each completion plus periodic full checkpoints.
+Call `NewJsonSerializer(path)`: it returns the `*JsonSerializer` and the `*Run` restored from disk (empty on a fresh start). Pass the serializer to `NewProcessor` and that same `*Run` to `Exec`, and call `Close()` on shutdown so the final checkpoint is written and incremental JSONL files are merged away. That gives incremental JSONL appends on each completion plus periodic full checkpoints (every 10s).
+
+After seeding a fresh run, call `CheckpointSync()` before `Exec`. Until a job's first update or the first periodic checkpoint, seeded jobs exist only in memory, and a crash in that window drops them from the resumed run.
 
 If you do not need disk persistence, use `NilSerializer` as the persistence argument (no-op append/checkpoint).
 
