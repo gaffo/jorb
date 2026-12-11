@@ -701,6 +701,7 @@ func (w *JsonSerializer[OC, JC]) Deserialize() (*Run[OC, JC], error) {
 // removed, then closes the active append handle. Always call Close after processing completes or when
 // handling SIGINT/SIGTERM so on-disk state is fully merged after a clean shutdown.
 var _ Serializer[any, any] = (*JsonSerializer[any, any])(nil)
+var _ Checkpointer = (*JsonSerializer[any, any])(nil)
 
 func (w *JsonSerializer[OC, JC]) Close() error {
 	if w.ticker != nil {
