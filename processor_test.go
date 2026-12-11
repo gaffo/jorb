@@ -2,6 +2,7 @@ package jorb
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -929,6 +930,85 @@ func TestProcessor_JsonSerializer_RestartPreservesRun(t *testing.T) {
 	require.True(t, mem.Equal(r2), "reopened run must match post-exec memory state (checkpoint + JSONL replay)")
 }
 
+func TestProcessor_JsonSerializer_CrashBeforeCheckpointKeepsSeededJobs(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "run.json")
+
+	ws, r, err := NewJsonSerializer[MyOverallContext, MyJobContext](statePath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ws.Close() })
+
+	const jobCount = 20
+	const completeBeforeCrash = 3
+	for i := 0; i < jobCount; i++ {
+		r.AddJob(MyJobContext{Count: i})
+	}
+	seeded := make([]string, 0, jobCount)
+	for id := range r.Jobs {
+		seeded = append(seeded, id)
+	}
+
+	var calls sync.Mutex
+	started := 0
+	blocked := make(chan struct{})
+	states := []State[MyAppContext, MyOverallContext, MyJobContext]{
+		{
+			TriggerState: TRIGGER_STATE_NEW,
+			Exec: func(ctx context.Context, ac MyAppContext, oc MyOverallContext, jc MyJobContext) (MyJobContext, string, []KickRequest[MyJobContext], error) {
+				calls.Lock()
+				started++
+				n := started
+				calls.Unlock()
+				if n <= completeBeforeCrash {
+					return jc, STATE_DONE, nil, nil
+				}
+				if n == completeBeforeCrash+1 {
+					close(blocked)
+				}
+				<-ctx.Done()
+				return jc, TRIGGER_STATE_NEW, nil, ctx.Err()
+			},
+			Concurrency: 1,
+		},
+		{
+			TriggerState: STATE_DONE,
+			Terminal:     true,
+		},
+	}
+
+	p, err := NewProcessor(MyAppContext{}, states, ws, nil)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		_ = p.Exec(ctx, r)
+		close(done)
+	}()
+
+	select {
+	case <-blocked:
+	case <-ctx.Done():
+		t.Fatal("first jobs never completed")
+	}
+
+	// Simulate a crash: reopen from disk without Close or CheckpointSync on ws.
+	ws2, r2, err := NewJsonSerializer[MyOverallContext, MyJobContext](statePath)
+	require.NoError(t, err)
+
+	cancel()
+	<-done
+	require.NoError(t, ws2.Close())
+
+	require.Len(t, r2.Jobs, jobCount, "every seeded job must survive a crash before the first periodic checkpoint")
+	for _, id := range seeded {
+		require.Contains(t, r2.Jobs, id)
+	}
+}
+
 func TestProcessor_Serialization(t *testing.T) {
 	t.Parallel()
 
@@ -1362,10 +1442,22 @@ func TestProcessor_CheckpointNotTriggeredDuringProcessing(t *testing.T) {
 	// Wait for all jobs to be executing (blocked on gate)
 	time.Sleep(100 * time.Millisecond)
 
-	// Checkpoint mtime should not have changed — timer is 1 hour, no kick from JobUpdate
+	// Exec writes one checkpoint holding every seeded job before dispatching work
+	startStat, err := os.Stat(statePath)
+	require.NoError(t, err)
+	require.True(t, startStat.ModTime().After(initMtime), "Exec must checkpoint before dispatching jobs")
+	raw, err := os.ReadFile(statePath)
+	require.NoError(t, err)
+	var onDisk Run[MyOverallContext, MyJobContext]
+	require.NoError(t, json.Unmarshal(raw, &onDisk))
+	require.Len(t, onDisk.Jobs, jobCount)
+
+	time.Sleep(100 * time.Millisecond)
+
+	// Checkpoint mtime should not have changed since — timer is 10s, no kick from JobUpdate
 	afterStat, err := os.Stat(statePath)
 	require.NoError(t, err)
-	require.Equal(t, initMtime, afterStat.ModTime(), "checkpoint should not have been rewritten while jobs are in-flight with long CheckpointInterval")
+	require.Equal(t, startStat.ModTime(), afterStat.ModTime(), "checkpoint should not have been rewritten while jobs are in-flight with long CheckpointInterval")
 
 	// Release all jobs
 	gate.Unlock()

@@ -7,6 +7,14 @@ type Serializer[OC any, JC any] interface {
 	Deserialize() (*Run[OC, JC], error)
 }
 
+// Checkpointer is an optional interface a [Serializer] can implement to write the whole run to durable
+// storage synchronously. [Processor.Exec] calls it once before dispatching any work, so jobs added with
+// [Run.AddJob] or [Run.AddJobWithState] survive a crash even if they never receive an update.
+// [JsonSerializer] implements it.
+type Checkpointer interface {
+	CheckpointSync() error
+}
+
 // NilSerializer is a no-op [Serializer]: it does not persist to disk.
 type NilSerializer[OC any, JC any] struct{}
 
