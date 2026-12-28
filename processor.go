@@ -217,7 +217,7 @@ func (s stateStorage[AC, OC, JC]) runNextWaitingJob(state string) {
 
 	waiting := s.stateWaitingJobsMap[state]
 	job := waiting[0]
-	waiting[0] = Job[JC]{} // let the job be garbage collected while the array is still in use
+	waiting[0] = Job[JC]{} // free the job's memory; waiting[1:] alone would keep it
 	s.stateWaitingJobsMap[state] = waiting[1:]
 	s.stateStatusMap[job.State].Waiting -= 1
 
