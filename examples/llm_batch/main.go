@@ -100,11 +100,6 @@ func main() {
 		for i := 0; i < 1000; i++ {
 			run.AddJobWithState(Job{ID: i, Prompt: fmt.Sprintf("What is %d squared?", i)}, "complete")
 		}
-		// Write the seeded jobs to disk now. Otherwise jobs that have not run yet
-		// exist only in memory until the first periodic checkpoint.
-		if err := store.CheckpointSync(); err != nil {
-			log.Fatal(err)
-		}
 	}
 
 	app := App{Model: newFakeModel(), Out: json.NewEncoder(out)}

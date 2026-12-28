@@ -227,9 +227,7 @@ You can use a nil one but I hook this up to a hash of progress bars per state to
 You have to have one cause I'm too lazy to deal with nil.
 
 # Persistence (JsonSerializer)
-Call `NewJsonSerializer(path)`: it returns the `*JsonSerializer` and the `*Run` restored from disk (empty on a fresh start). Pass the serializer to `NewProcessor` and that same `*Run` to `Exec`, and call `Close()` on shutdown so the final checkpoint is written and incremental JSONL files are merged away. That gives incremental JSONL appends on each completion plus periodic full checkpoints (every 10s).
-
-After seeding a fresh run, call `CheckpointSync()` before `Exec`. Until a job's first update or the first periodic checkpoint, seeded jobs exist only in memory, and a crash in that window drops them from the resumed run.
+Use `NewJsonSerializer` with a checkpoint file path and `JsonSerializerConfig{}`, pass the returned `*JsonSerializer` and `*Run` into `NewProcessor`, and call `Close()` on shutdown so the final checkpoint is written and incremental JSONL files are merged away. That gives incremental JSONL appends on each completion plus periodic full checkpoints.
 
 If you do not need disk persistence, use `NilSerializer` as the persistence argument (no-op append/checkpoint).
 

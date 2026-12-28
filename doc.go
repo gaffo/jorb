@@ -29,8 +29,8 @@
 // # Persistence
 //
 // [NewJsonSerializer] restores the last run from disk, appends each job update
-// to a JSONL file, and checkpoints periodically, so killing the process loses
-// little work. Use [NilSerializer] when you do not need to resume.
+// to a JSONL file, and writes full checkpoints along the way, so killing the
+// process loses little work. Use [NilSerializer] when you do not need to resume.
 //
 // # When not to use jorb
 //
