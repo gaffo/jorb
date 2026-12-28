@@ -14,6 +14,10 @@ After cloning, wire git to the committed hooks once:
 
 `pre-commit` and `pre-push` run build and tests. `commit-msg` checks the format below. Use `git commit --no-verify` or `git push --no-verify` only when you fully intend to skip checks (avoid for normal PRs).
 
+## Wire format
+
+The checkpoint and write log are read across versions, so changing their format is a breaking change. `wire_format_test.go` checks the code against files written by a released version, in `testdata/wire/`. If those tests fail, do not edit the existing files to make them pass; ask the maintainer first.
+
 ## Commit messages
 
 Write the subject/summary as **up to 80 words** (not more). Then **one blank line**. Then **one paragraph** with a direct, no-fluff description of what changed and why it matters—no bullet lists in the body, no marketing filler, and no second paragraph.
