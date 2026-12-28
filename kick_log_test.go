@@ -70,9 +70,8 @@ func TestProcessor_PersistsParentAndKicksTogether(t *testing.T) {
 	}
 }
 
-// A crash can cut the log at any byte. The batch must come back whole or not at all, records before
-// it must survive, and the run must always open.
-func TestJsonSerializer_JobUpdateBatchAllOrNothingAtEveryCut(t *testing.T) {
+// A crash can cut the log at any byte. A log cut inside a batch must be reported, never loaded in part.
+func TestJsonSerializer_JobUpdateBatchCutShortIsReported(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -96,25 +95,40 @@ func TestJsonSerializer_JobUpdateBatchAllOrNothingAtEveryCut(t *testing.T) {
 	for cut := len(prefix); cut <= len(full); cut++ {
 		require.NoError(t, os.WriteFile(cutPath, full[:cut], 0600))
 		r := NewRun[MyOverallContext, MyJobContext]("cut", MyOverallContext{})
-		require.NoError(t, replayJSONLFile(cutPath, r, 1<<20), "cut at byte %d", cut)
+		err := replayJSONLFile(cutPath, r, 1<<20)
 
-		want := 1
-		if cut >= len(full)-1 { // only the trailing newline is missing
-			want = 4
+		switch {
+		case cut == len(prefix):
+			require.NoError(t, err)
+			require.Len(t, r.Jobs, 1)
+		case cut >= len(full)-1: // only the trailing newline is missing
+			require.NoError(t, err)
+			require.Len(t, r.Jobs, 4)
+		default:
+			require.Error(t, err, "cut at byte %d", cut)
+			require.Len(t, r.Jobs, 1, "no part of the batch may be applied, cut at byte %d", cut)
 		}
-		require.Len(t, r.Jobs, want, "cut at byte %d of %d", cut, len(full))
-		require.Contains(t, r.Jobs, "before")
 	}
-
-	crashed := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(crashed, "run.incremental.jsonl"), full[:len(full)-10], 0600))
-	ws2, r, err := NewJsonSerializer[MyOverallContext, MyJobContext](filepath.Join(crashed, "run.json"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = ws2.Close() })
-	require.Len(t, r.Jobs, 1)
 }
 
-func TestJsonSerializer_CorruptCompleteLineStillFails(t *testing.T) {
+func TestJsonSerializer_IncompleteBatchFailsToOpenAndKeepsLog(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "run.json")
+	logPath := filepath.Join(filepath.Dir(path), "run.incremental.jsonl")
+	log := []byte(`{"v":1,"op":"job","job":{"Id":"p","State":"done"},"more":true}` + "\n" +
+		`{"v":1,"op":"job","job":{"Id":"p->0","State":"child"},"more":true}` + "\n")
+	require.NoError(t, os.WriteFile(logPath, log, 0600))
+
+	_, _, err := NewJsonSerializer[MyOverallContext, MyJobContext](path)
+	require.ErrorContains(t, err, logPath)
+	require.ErrorContains(t, err, "incomplete batch at end of file: lines 1-2")
+	after, readErr := os.ReadFile(logPath)
+	require.NoError(t, readErr)
+	require.Equal(t, log, after)
+}
+
+func TestJsonSerializer_CorruptLogLineFailsToOpen(t *testing.T) {
 	t.Parallel()
 
 	path := filepath.Join(t.TempDir(), "run.json")

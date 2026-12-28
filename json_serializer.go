@@ -308,7 +308,7 @@ func (w *JsonSerializer[OC, JC]) loadCheckpointAndReplay() (*Run[OC, JC], uint64
 	}
 	if _, err := os.Stat(w.appendPath); err == nil {
 		if err := replayJSONLFile(w.appendPath, run, maxLineBytes); err != nil {
-			return nil, 0, fmt.Errorf("replay active append log: %w", err)
+			return nil, 0, fmt.Errorf("replay %s: %w", w.appendPath, err)
 		}
 	}
 
@@ -384,9 +384,8 @@ type jsonlRecord[JC any] struct {
 	More bool    `json:"more,omitempty"` // the next line belongs to the same batch
 }
 
-// replayJSONLFile applies every complete batch in the file. A crash can cut the last write short, so an
-// unparseable final line without a newline, and a batch without its last line, are dropped. Any other
-// bad line is an error.
+// replayJSONLFile applies the log to run. A line that does not parse, or a batch whose last line is missing,
+// is an error: the files are left as they are so someone can inspect and repair them.
 func replayJSONLFile[OC, JC any](path string, run *Run[OC, JC], maxLineBytes int) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -396,14 +395,6 @@ func replayJSONLFile[OC, JC any](path string, run *Run[OC, JC], maxLineBytes int
 	sc := bufio.NewScanner(f)
 	buf := make([]byte, 0, 64<<10)
 	sc.Buffer(buf, maxLineBytes)
-	terminated := true
-	sc.Split(func(data []byte, atEOF bool) (int, []byte, error) {
-		advance, token, err := bufio.ScanLines(data, atEOF)
-		if advance > 0 {
-			terminated = data[advance-1] == '\n'
-		}
-		return advance, token, err
-	})
 	var batch []Job[JC]
 	lineNum := 0
 	for sc.Scan() {
@@ -411,10 +402,6 @@ func replayJSONLFile[OC, JC any](path string, run *Run[OC, JC], maxLineBytes int
 		line := sc.Bytes()
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
-		}
-		if !terminated && !json.Valid(line) {
-			slog.Warn("dropping incomplete final line in write log", "path", path, "line", lineNum)
-			break
 		}
 		rec, err := parseJSONLLine[JC](line)
 		if err != nil {
@@ -429,10 +416,14 @@ func replayJSONLFile[OC, JC any](path string, run *Run[OC, JC], maxLineBytes int
 		}
 		batch = batch[:0]
 	}
-	if len(batch) > 0 {
-		slog.Warn("dropping incomplete final batch in write log", "path", path, "jobs", len(batch))
+	if err := sc.Err(); err != nil {
+		return err
 	}
-	return sc.Err()
+	if len(batch) > 0 {
+		return fmt.Errorf("incomplete batch at end of file: lines %d-%d (first job %q) are marked \"more\" but the batch's last line is missing",
+			lineNum-len(batch)+1, lineNum, batch[0].Id)
+	}
+	return nil
 }
 
 func parseJSONLLine[JC any](line []byte) (jsonlRecord[JC], error) {
@@ -471,8 +462,8 @@ func (w *JsonSerializer[OC, JC]) openAppend() error {
 }
 
 // JobUpdate appends the jobs to the write log, one JSON object per line (hot path), as one batch with one
-// write and one fsync. Every line but the last is marked "more"; replay ignores a batch whose last line is
-// missing. When no checkpoint timer is set it also schedules an asynchronous full checkpoint, after
+// write and one fsync. Every line but the last is marked "more", so replay can tell when a crash cut the
+// batch short. When no checkpoint timer is set it also schedules an asynchronous full checkpoint, after
 // [appendMu] is released so the checkpoint goroutine never blocks on the append lock.
 func (w *JsonSerializer[OC, JC]) JobUpdate(jobs ...Job[JC]) error {
 	if len(jobs) == 0 {
