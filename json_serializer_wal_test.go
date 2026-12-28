@@ -418,3 +418,64 @@ func TestProcessor_ExecMayChangeMapsInPlace(t *testing.T) {
 		require.Equal(t, 5, j.C.M["49"], "changes made in place must be kept")
 	}
 }
+
+type dirtyJC struct {
+	Map    map[string]string
+	Nested map[string][]string
+	Slice  []string
+	Ptr    *string
+}
+
+// A full write that happens while Exec is halfway through changing a job must save the job as it was before
+// that Exec started, and must save the changes once it has finished.
+func TestProcessor_FullWriteHasNoDirtyReads(t *testing.T) {
+	t.Parallel()
+	cp := filepath.Join(t.TempDir(), "state.json")
+	ws, run, err := NewJsonSerializer[MyOverallContext, dirtyJC](cp)
+	require.NoError(t, err)
+	value := func(s string) dirtyJC {
+		return dirtyJC{Map: map[string]string{"k": s}, Nested: map[string][]string{"k": {s}}, Slice: []string{s}, Ptr: &s}
+	}
+	run.AddJobWithState(value("clean"), "work")
+
+	halfway, release := make(chan struct{}), make(chan struct{})
+	states := []State[MyAppContext, MyOverallContext, dirtyJC]{
+		{TriggerState: "work", Concurrency: 1, Exec: func(_ context.Context, _ MyAppContext, _ MyOverallContext, jc dirtyJC) (dirtyJC, string, []KickRequest[dirtyJC], error) {
+			jc.Map["k"], jc.Nested["k"][0], jc.Slice[0], *jc.Ptr = "dirty", "dirty", "dirty", "dirty"
+			close(halfway)
+			<-release
+			return value("finished"), "done", nil, nil
+		}},
+		{TriggerState: "done", Terminal: true},
+	}
+	p, err := NewProcessor(MyAppContext{}, states, ws, &NilStatusListener{})
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() { done <- p.Exec(context.Background(), run) }()
+
+	saved := func() Job[dirtyJC] {
+		data, err := os.ReadFile(cp)
+		require.NoError(t, err)
+		var r Run[MyOverallContext, dirtyJC]
+		require.NoError(t, json.Unmarshal(data, &r))
+		require.Len(t, r.Jobs, 1)
+		for _, j := range r.Jobs {
+			return j
+		}
+		panic("unreachable")
+	}
+
+	<-halfway
+	syncErr := ws.CheckpointSync()
+	during := saved()
+	close(release)
+	require.NoError(t, <-done)
+	require.NoError(t, syncErr)
+	assert.Equal(t, "work", during.State)
+	assert.Equal(t, value("clean"), during.C, "the full write saved changes from an Exec that had not finished")
+
+	require.NoError(t, ws.Close())
+	after := saved()
+	assert.Equal(t, "done", after.State)
+	assert.Equal(t, value("finished"), after.C)
+}
