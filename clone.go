@@ -5,20 +5,8 @@ import (
 	"reflect"
 )
 
-// cloneContext gives an Exec function its own copy of a job context.
-//
-// Assigning a struct in Go does not copy the maps, slices and pointers inside it. Without this, Exec and
-// Run.Jobs would use the same map, and Exec writing to it while a full checkpoint encodes it to JSON would
-// crash the program.
-//
-// Only data the JSON encoder reads needs copying. These keep their original value:
-//   - unexported fields and fields tagged json:"-", because they are never written to JSON. They often hold
-//     things that must not be copied, such as a client or a database handle.
-//   - types with their own MarshalJSON, such as time.Time, because we can't know what is safe to copy inside
-//     them. If one holds a map, Exec must replace the map instead of changing it in place.
-//
-// maps.Clone and slices.Clone copy only the top level, and common deep-copy packages leave unexported fields
-// empty in the copy, which would lose them between states.
+// cloneContext copies a job context so a full write can save the job while Exec is changing it.
+// Anything that isn't written to JSON is not copied, nor are types with their own MarshalJSON.
 func cloneContext[JC any](c JC) JC {
 	v := reflect.ValueOf(&c).Elem()
 	v.Set(cloneValue(v, map[cloneKey]reflect.Value{}))
