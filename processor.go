@@ -297,10 +297,8 @@ func (p *Processor[AC, OC, JC]) init() {
 func (p *Processor[AC, OC, JC]) Exec(ctx context.Context, r *Run[OC, JC]) error {
 	p.init()
 
-	if cp, ok := p.serializer.(Checkpointer); ok {
-		if err := cp.CheckpointSync(); err != nil {
-			return fmt.Errorf("initial checkpoint: %w", err)
-		}
+	if err := p.serializer.CheckpointSync(); err != nil {
+		return fmt.Errorf("initial checkpoint: %w", err)
 	}
 
 	if p.stateStorage.allJobsAreTerminal(r) {
