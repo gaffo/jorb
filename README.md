@@ -170,7 +170,18 @@ You can use a nil one but I hook this up to a hash of progress bars per state to
 You have to have one cause I'm too lazy to deal with nil.
 
 # Persistence (JsonSerializer)
-Use `NewJsonSerializer` with a checkpoint file path and `JsonSerializerConfig{}`, pass the returned `*JsonSerializer` and `*Run` into `NewProcessor`, and call `Close()` on shutdown so the final checkpoint is written and incremental JSONL files are merged away. That gives incremental JSONL appends on each completion plus periodic full checkpoints.
+Call `NewJsonSerializer` with a file path, pass the returned `*JsonSerializer` and `*Run` into `NewProcessor`, and call `Close()` on shutdown to write a final full save.
+
+* **Starting:** opening a new run writes nothing. If there is no run file the returned run is empty, so seed your jobs. Otherwise you get the saved run back.
+* **Each job update** is appended to a write log next to the run file. If no full write is running, that update also copies the run in memory, starts a new log and kicks off a full write in the background. It never waits for the full write.
+* **Each full write** goes to a temp file, replaces the run file, then deletes the logs it covers. If one fails, its logs are kept and a later update retries it.
+
+What you can lose:
+
+* **App crash or `kill -9`:** no saved updates, once the first full write has finished. Before that there is no run file, so the next start is empty and you seed again.
+* **Power loss or OS crash:** possibly the updates since the last full write, because log appends are not synced to the drive.
+
+Each exec gets its own copy of the maps, slices and pointers in your JC, so you can change them in place. Fields tagged `json:"-"`, unexported fields and types with their own `MarshalJSON` are shared, not copied.
 
 If you do not need disk persistence, use `NilSerializer` as the persistence argument (no-op append/checkpoint).
 
@@ -181,9 +192,7 @@ This does all the work: construct it with an app context and states, then `Exec`
 This is super alpha software. I am point releasing it every breaking change at the v0.0.x level. 
 
 There are several places where I just log.Fatal if the app is in an invalid state especially if a unknown state string is found. The nice thing
-is the app tries to checkpoint the run file state every job completion, so you usually lose little information.
-
-State saving: about that, work is definitely queueing up before it gets serialized. I need to optimize this better with batching so I'm not doing as many expensive saves.
+is every job completion goes to the write log, so you usually lose little information.
 
 Throughput: speaking of throughput, there's definitely room for improvement here.  Too much work is getting queued up for the processors. 
 Too much work is stacking up on the return queue.

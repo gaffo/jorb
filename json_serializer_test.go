@@ -19,11 +19,11 @@ func TestNewJsonSerializer_FreshDir(t *testing.T) {
 
 	ws, run, err := NewJsonSerializer[MyOverallContext, MyJobContext](cp)
 	require.NoError(t, err)
-	defer ws.Close()
 
 	assert.NotNil(t, run)
-	_, err = os.Stat(cp)
-	require.NoError(t, err, "materialize should write checkpoint")
+	assert.Empty(t, dirNames(t, dir), "opening a new run must not create files")
+	require.NoError(t, ws.Close())
+	assert.Empty(t, dirNames(t, dir), "closing an empty, never-saved run must not create files")
 }
 
 func TestJsonSerializer_ReplayOnRestart(t *testing.T) {

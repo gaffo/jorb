@@ -375,8 +375,7 @@ func (p *Processor[AC, OC, JC]) handleReturn(r *Run[OC, JC], completedJob Return
 	p.stateStorage.runNextWaitingJob(completedJob.PriorState)
 
 	r.UpdateJob(completedJob.Job)
-	p.stateStorage.processJob(completedJob.Job)
-
+	next := []Job[JC]{completedJob.Job}
 	for idx, kickRequest := range completedJob.KickRequests {
 		job := Job[JC]{
 			Id:          fmt.Sprintf("%s->%d", completedJob.Job.Id, idx),
@@ -385,11 +384,15 @@ func (p *Processor[AC, OC, JC]) handleReturn(r *Run[OC, JC], completedJob Return
 			StateErrors: map[string][]string{},
 		}
 		r.UpdateJob(job)
-		p.stateStorage.processJob(job)
+		next = append(next, job)
 	}
 
+	// Save before dispatching, so no step starts from an update that a crash could undo.
 	if err := p.persistAfterCompletion(r, completedJob); err != nil {
 		log.Fatalf("Error serializing, aborting now to not lose work: %v", err)
+	}
+	for _, job := range next {
+		p.stateStorage.processJob(job)
 	}
 
 	return completedJob.PriorState != completedJob.Job.State || len(completedJob.KickRequests) > 0
@@ -469,9 +472,10 @@ func (s *StateExec[AC, OC, JC]) Run() {
 // Exec, and result classification (timeout / error / success). The returned
 // Return is ready to send on the processor's return channel.
 func (s *StateExec[AC, OC, JC]) executeOne(j Job[JC]) Return[JC] {
-	// Job is passed by value but StateErrors is a map: clone so we don't race
-	// persistence reading r.Jobs.
+	// Job is passed by value but StateErrors and the job context can hold maps:
+	// clone so we don't race persistence reading r.Jobs.
 	j.StateErrors = cloneStateErrorsMap(j.StateErrors)
+	j.C = cloneContext(j.C)
 
 	s.applyRateLimit(j.Id)
 

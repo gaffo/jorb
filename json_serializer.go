@@ -1,75 +1,38 @@
-// JSON run persistence: append-only JSONL for each job update plus asynchronous full checkpoints to the
-// main checkpoint file (atomic rename). This file implements [JsonSerializer] and [Serializer].
+// JSON run persistence: a write log plus full checkpoints, in the style of a database WAL.
 //
-// # Architecture Overview
+// # Files (for a checkpoint path of run.json)
 //
-// JsonSerializer maintains durable job state through two mechanisms:
+//   - run.json: the last full checkpoint, replaced atomically
+//   - run.json.tmp: a full checkpoint still being written
+//   - run.incremental.jsonl: the active write log, one line per job update
+//   - run.incremental.sealed.NNNNNN.jsonl: a log covered by the checkpoint being written
 //
-//  1. Incremental JSONL appends (.incremental.jsonl) - Hot path for JobUpdate
-//  2. Full checkpoint snapshots (.json) - Cold path consolidation
+// # Writing
 //
-// # Write Path (JobUpdate)
+// Opening a new run creates no files. Every [JsonSerializer.JobUpdate], including the first, appends to the
+// active log. If a full checkpoint is being written, that is all it does.
+// Otherwise the same update also copies the run in memory, seals the active log, starts a new one, and
+// leaves a goroutine writing the copy to run.json.tmp, renaming it over run.json, and deleting the sealed
+// logs it covers. A failed checkpoint keeps its sealed logs; an update after a backoff (1s doubling to 16s)
+// tries again.
 //
-// Each JobUpdate appends a single JSONL line to the active .incremental.jsonl file
-// and fsyncs it for durability.
+// # Durability
 //
-// # Checkpoint Path (Background)
+// An update is safe from the process crashing or being killed once JobUpdate returns, because the operating
+// system has the data. The exception is a new run whose first full checkpoint has not finished: until
+// run.json exists there is no run to resume, and the next open starts empty. Log appends are not synced to the drive, so a power failure or operating system
+// crash can lose updates made since the last full checkpoint.
 //
-// Checkpoints run asynchronously in checkpointLoop, triggered by:
-//   - Timer (CheckpointInterval > 0)
-//   - Per-append kick (CheckpointInterval == 0, coalesced when busy)
+// # Recovery
 //
-// Checkpoint algorithm (atomic 3-phase):
-//  1. Rotate: Close active .incremental.jsonl → sealed .incremental.sealed.NNNNNN.jsonl
-//  2. Snapshot: Lock Run.m, copy Jobs map, write full state to .json.tmp
-//  3. Publish: Rename .json.tmp → .json, delete all sealed segments
+// [NewJsonSerializer] loads run.json, then replays sealed logs in order, then the active log. A final line
+// cut short by a crash is ignored. With no run.json there is no run to resume: leftover logs are
+// deleted, and the returned [Run] is empty.
 //
-// The atomic rename ensures checkpoint files are never partially written.
-// On restart, recoverCheckpointAtomic handles recovery from .tmp or .old files if needed.
+// # Shutdown
 //
-// # Recovery Path (NewJsonSerializer)
-//
-// On startup:
-//  1. Recover checkpoint from .tmp/.old if .json is missing (crash recovery)
-//  2. Load main checkpoint .json (if exists)
-//  3. Replay sealed .incremental.sealed.*.jsonl in order
-//  4. Replay active .incremental.jsonl
-//  5. Write clean checkpoint, delete all segments (materializeCleanIncremental)
-//
-// # Checkpoint Failure Handling
-//
-// If checkpoints fail (e.g., disk full), runCheckpoint implements exponential backoff:
-//   - 1s, 2s, 4s, 8s, max 30s between retries
-//   - Incremental appends continue during backoff (no data loss)
-//   - Recovery relies on replaying accumulated JSONL segments
-//
-// # Performance Characteristics
-//
-// Per-write samples on a typical Linux worker:
-//   - Incremental JSONL append with fsync: ~1-3ms average, low single-digit ms P90
-//   - Full checkpoint scales with job count × payload size (tens to hundreds of ms)
-//
-// Hot-path work (JobUpdate) stays bounded by small line appends; full-run checkpoint cost
-// is confined to background checkpoint goroutine and explicit CheckpointSync/Close calls.
-//
-// # Shutdown and Ctrl-C
-//
-// Call [JsonSerializer.Close] when stopping [Processor.Exec] (or from a signal handler).
-// Close stops the checkpoint worker, runs a final synchronous checkpoint so all state is
-// merged into the main checkpoint file and incremental segment files are cleared—equivalent
-// to flush/finalize. Relying on process exit without Close leaves the last JSONL segments
-// plus checkpoint for replay (still consistent), but Close avoids relying on replay alone
-// after a clean stop.
-//
-// # Why This Approach
-//
-// Measured alternatives comparing performance characteristics:
-//   - Incremental JSONL lines ([JsonSerializer.JobUpdate]) stay ~1-3ms avg with fsync
-//   - Rewriting entire run to JSON on every completion scales with total run size,
-//     reaching tens to hundreds of milliseconds per write on large runs
-//
-// So completion-time work stays bounded by small line appends; full-run JSON cost is
-// confined to background checkpoints and explicit CheckpointSync/Close.
+// Call [JsonSerializer.Close] to merge everything into run.json. Exiting without it is safe; the next
+// open replays the logs.
 package jorb
 
 import (
@@ -78,6 +41,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -90,37 +54,12 @@ import (
 
 const jsonlRecordVersion = 1
 
-// jsonSerializerConfig configures JSONL append plus asynchronous checkpoint behavior.
-//
-// # Checkpoint Strategy
-//
-// JsonSerializer uses a dual-persistence model:
-//   - Hot path: Fast JSONL appends to .incremental.jsonl for each JobUpdate
-//   - Cold path: Periodic full checkpoint snapshots to the main .json file
-//
-// CheckpointInterval controls when full checkpoints occur. There are two checkpoint triggers:
-//  1. Time-based (CheckpointInterval > 0): Runs checkpoint on a timer
-//  2. Per-append (CheckpointInterval == 0): Schedules checkpoint after each JobUpdate (coalesced)
-//
-// MaxReplayLineBytes caps individual JSONL line size during replay (default 256MB).
-// Increase if you have very large job contexts; decrease to limit memory on constrained systems.
-//
-// For development/testing (no persistence needed):
-//
-//	Use NilSerializer instead
 type jsonSerializerConfig struct {
-	// CheckpointInterval runs a full checkpoint on this interval when > 0.
-	// When 0, checkpoints are scheduled after each JobUpdate (coalesced if multiple updates occur rapidly).
-	// Checkpoints merge all incremental JSONL files into the main checkpoint file.
-	CheckpointInterval time.Duration
-
-
 	// MaxReplayLineBytes caps individual JSONL line size during replay (default 256MB if zero).
-	// Increase for large job contexts; decrease to limit memory usage on constrained systems.
 	MaxReplayLineBytes int
 }
 
-// JsonSerializer implements [Serializer] with durability via JSONL plus periodic full checkpoints.
+// JsonSerializer implements [Serializer] with a write log plus full checkpoints.
 // Construct with [NewJsonSerializer]; the returned *Run must be the same instance passed to [Processor.Exec].
 type JsonSerializer[OC, JC any] struct {
 	checkpointPath string
@@ -132,21 +71,19 @@ type JsonSerializer[OC, JC any] struct {
 
 	run *Run[OC, JC]
 
-	appendMu   sync.Mutex
+	// mu guards the fields below. It is held for appends and the in-memory copy, never while a full
+	// checkpoint is written. Lock order: mu, run.m.
+	mu         sync.Mutex
+	idle       *sync.Cond // signaled when writing becomes false
+	writing    bool       // a full checkpoint is being written
 	appendFile *os.File
+	sealed     []string // sealed logs, oldest first
 	sealSeq    uint64
-
-	ckMu              sync.Mutex
-	checkpointBusy    bool
-	checkpointPending bool
-	ckFailures        int       // consecutive checkpoint failures for backoff
-	ckBackoffUntil    time.Time // skip checkpoints until this time
-
-	stop chan struct{}
-	done chan struct{}
-
-	ticker *time.Ticker
-	kick   chan struct{}
+	hasBase    bool // checkpointPath holds a full checkpoint
+	closed     bool
+	lastErr    error // result of the last checkpoint
+	backoff    time.Duration
+	retryAt    time.Time
 }
 
 // incrementalStemPaths derives sibling JSONL paths from the checkpoint file path.
@@ -168,7 +105,8 @@ func sealedIncrementalPath(dir, stem string, seq uint64) string {
 	return filepath.Join(dir, fmt.Sprintf("%s.incremental.sealed.%06d.jsonl", stem, seq))
 }
 
-// NewJsonSerializer loads checkpoint + replays JSONL segments, returns the store and the restored Run.
+// NewJsonSerializer loads the last checkpoint and replays its logs, returning the store and the restored Run.
+// When there is no checkpoint the Run is empty, and nothing is written until the first job update.
 func NewJsonSerializer[OC, JC any](checkpointPath string) (*JsonSerializer[OC, JC], *Run[OC, JC], error) {
 	dir, stem, appendPath := incrementalStemPaths(checkpointPath)
 	if err := os.MkdirAll(dir, 0600); err != nil {
@@ -180,123 +118,85 @@ func NewJsonSerializer[OC, JC any](checkpointPath string) (*JsonSerializer[OC, J
 		dir:            dir,
 		stem:           stem,
 		appendPath:     appendPath,
-		cfg: jsonSerializerConfig{
-			CheckpointInterval: time.Second * 10,
-		},
-		sealSeq: 0,
-		stop:    make(chan struct{}),
-		done:    make(chan struct{}),
-		kick:    make(chan struct{}, 1),
 	}
+	w.idle = sync.NewCond(&w.mu)
 
 	if err := recoverCheckpointAtomic(checkpointPath); err != nil {
 		return nil, nil, err
 	}
 
-	run, _, err := w.loadCheckpointAndReplay()
+	run, maxSeq, err := w.loadCheckpointAndReplay()
 	if err != nil {
 		return nil, nil, err
 	}
 	w.run = run
-	if err := w.materializeCleanIncremental(); err != nil {
+	w.sealSeq = maxSeq
+	if w.sealed, _, err = w.listSealedSegments(); err != nil {
 		return nil, nil, err
 	}
 
-	if err := w.openAppend(); err != nil {
-		return nil, nil, err
+	if !w.hasBase {
+		// With no checkpoint there is no run for leftover logs to belong to.
+		if err := removeLogs(append(w.sealed, w.appendPath)); err != nil {
+			return nil, nil, err
+		}
+		w.sealed, w.sealSeq = nil, 0
 	}
 
-	if w.cfg.CheckpointInterval > 0 {
-		w.ticker = time.NewTicker(w.cfg.CheckpointInterval)
+	// Never append to a log from an earlier process: its last line may be cut short.
+	if err := w.sealAppendLocked(); err != nil {
+		return nil, nil, err
 	}
-	go w.checkpointLoop()
 
 	return w, run, nil
 }
 
-// recoverCheckpointAtomic handles crash recovery for the atomic checkpoint protocol.
-//
-// Checkpoint files follow the pattern:
-//   - checkpoint.json: The authoritative checkpoint (atomically renamed from .tmp)
-//   - checkpoint.json.tmp: In-progress checkpoint being written
-//   - checkpoint.json.old: Previous checkpoint (backup during rename, cleaned after)
-//
-// Recovery logic:
-//  1. If .json exists → Normal case, clean up any orphaned .tmp/.old
-//  2. If .json missing + .tmp exists → Crash during rename, promote .tmp to .json
-//  3. If .json missing + .old exists → Crash before cleanup, restore .old to .json
-//  4. If none exist → Fresh start (NewJsonSerializer will initialize empty Run)
-//
-// This ensures we never lose a checkpoint: either the new one completed (.json),
-// or we can recover from in-progress (.tmp) or previous (.old) state.
+// recoverCheckpointAtomic clears an unfinished checkpoint. The rename over checkpointPath is atomic, so a
+// .tmp file is always an unfinished write and never the only good copy. A .old file is left by earlier
+// versions and is restored only when there is no checkpoint.
 func recoverCheckpointAtomic(checkpointPath string) error {
-	tmpPath := checkpointPath + ".tmp"
+	if err := os.Remove(checkpointPath + ".tmp"); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	oldPath := checkpointPath + ".old"
-
-	// Check if main checkpoint exists
-	_, errMain := os.Stat(checkpointPath)
-	mainExists := errMain == nil
-
-	// Prefer completed checkpoint over orphaned tmp or old.
-	if mainExists {
-		_ = os.Remove(tmpPath)
+	_, err := os.Stat(checkpointPath)
+	if err == nil {
 		_ = os.Remove(oldPath)
 		return nil
 	}
-
-	// No main checkpoint exists; try to recover from tmp or old.
-	if !os.IsNotExist(errMain) {
-		return errMain // Unexpected stat error
+	if !os.IsNotExist(err) {
+		return err
 	}
-
-	// Try tmp file first
-	if _, err := os.Stat(tmpPath); err == nil {
-		if err := os.Rename(tmpPath, checkpointPath); err != nil {
-			return fmt.Errorf("recover checkpoint from tmp: %w", err)
-		}
-		_ = os.Remove(oldPath)
-		return nil
+	if err := os.Rename(oldPath, checkpointPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("recover checkpoint from old: %w", err)
 	}
-
-	// Try old file
-	if _, err := os.Stat(oldPath); err == nil {
-		if err := os.Rename(oldPath, checkpointPath); err != nil {
-			return fmt.Errorf("recover checkpoint from old: %w", err)
-		}
-		_ = os.Remove(tmpPath)
-		return nil
-	}
-
 	return nil
 }
 
 func (w *JsonSerializer[OC, JC]) loadCheckpointAndReplay() (*Run[OC, JC], uint64, error) {
-	var run *Run[OC, JC]
-	if _, err := os.Stat(w.checkpointPath); err != nil {
-		if os.IsNotExist(err) {
-			var oc OC
-			run = NewRun[OC, JC]("default", oc)
-		} else {
-			return nil, 0, err
-		}
-	} else {
-		data, err := os.ReadFile(w.checkpointPath)
-		if err != nil {
-			return nil, 0, err
-		}
-		dec := json.NewDecoder(bytes.NewReader(data))
-		var r Run[OC, JC]
-		if err := dec.Decode(&r); err != nil {
-			return nil, 0, err
-		}
-		r.Init()
-		run = &r
-	}
-
 	sealed, maxSeq, err := w.listSealedSegments()
 	if err != nil {
 		return nil, 0, err
 	}
+
+	data, err := os.ReadFile(w.checkpointPath)
+	if os.IsNotExist(err) {
+		var oc OC
+		return NewRun[OC, JC]("default", oc), maxSeq, nil
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	run := &Run[OC, JC]{}
+	if err := json.Unmarshal(data, run); err != nil {
+		return nil, 0, fmt.Errorf("load %s: %w", w.checkpointPath, err)
+	}
+	if run.Jobs == nil {
+		run.Jobs = map[string]Job[JC]{}
+	}
+	run.Init()
+	w.hasBase = true
+
 	maxLineBytes := w.cfg.MaxReplayLineBytes
 	if maxLineBytes == 0 {
 		maxLineBytes = 256 << 20 // 256MB default
@@ -387,17 +287,38 @@ func replayJSONLFile[OC, JC any](path string, run *Run[OC, JC], maxLineBytes int
 	buf := make([]byte, 0, 64<<10)
 	sc.Buffer(buf, maxLineBytes)
 	lineNum := 0
+	var badLine error
 	for sc.Scan() {
 		lineNum++
 		line := sc.Bytes()
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
+		if badLine != nil {
+			return badLine
+		}
 		if err := applyJSONLLine[OC, JC](line, run); err != nil {
-			return fmt.Errorf("line %d: %w", lineNum, err)
+			badLine = fmt.Errorf("line %d: %w", lineNum, err)
 		}
 	}
-	return sc.Err()
+	if err := sc.Err(); err != nil {
+		return err
+	}
+	if badLine != nil {
+		// Only a last line without its newline is a write cut short by a crash.
+		last := make([]byte, 1)
+		if _, err := f.Seek(-1, io.SeekEnd); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(f, last); err != nil {
+			return err
+		}
+		if last[0] == '\n' {
+			return badLine
+		}
+		slog.Warn("ignoring incomplete last line in write log", "file", path, "err", badLine)
+	}
+	return nil
 }
 
 func applyJSONLLine[OC, JC any](line []byte, run *Run[OC, JC]) error {
@@ -421,37 +342,12 @@ func applyJSONLLine[OC, JC any](line []byte, run *Run[OC, JC]) error {
 	return nil
 }
 
-// materializeCleanIncremental writes a checkpoint from current memory and removes all incremental
-// segment files on disk so the next session cannot double-replay segments.
-func (w *JsonSerializer[OC, JC]) materializeCleanIncremental() error {
-	snap := w.snapshotRun()
-	if err := w.writeCheckpointAtomic(snap); err != nil {
-		return err
-	}
-	return w.removeAllAppendArtifacts()
-}
-
-func (w *JsonSerializer[OC, JC]) openAppend() error {
-	w.appendMu.Lock()
-	defer w.appendMu.Unlock()
-	f, err := os.OpenFile(w.appendPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	w.appendFile = f
-	return nil
-}
-
-// JobUpdate appends one JSON object per line (hot path) and schedules an asynchronous full checkpoint
-// when the append succeeds (coalesced with other work). scheduleCheckpoint runs after [appendMu] is released
-// so the checkpoint goroutine never blocks on the append lock.
+// JobUpdate appends the job to the write log and, if no full checkpoint is being written, starts one in the
+// background. It never waits for a checkpoint. If the first checkpoint of a new run failed, updates return
+// that error, because without it the log cannot be resumed.
 func (w *JsonSerializer[OC, JC]) JobUpdate(job Job[JC]) error {
-	w.appendMu.Lock()
-	if w.appendFile == nil {
-		w.appendMu.Unlock()
-		return errors.New("json serializer closed")
-	}
-	enc := json.NewEncoder(w.appendFile)
+	var line bytes.Buffer
+	enc := json.NewEncoder(&line)
 	enc.SetEscapeHTML(false)
 	rec := struct {
 		V   int     `json:"v"`
@@ -459,155 +355,45 @@ func (w *JsonSerializer[OC, JC]) JobUpdate(job Job[JC]) error {
 		Job Job[JC] `json:"job"`
 	}{V: jsonlRecordVersion, Op: "job", Job: job}
 	if err := enc.Encode(rec); err != nil {
-		w.appendMu.Unlock()
 		return err
 	}
-	if err := w.appendFile.Sync(); err != nil {
-		w.appendMu.Unlock()
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return errors.New("json serializer closed")
+	}
+	if !w.hasBase && w.lastErr != nil {
+		return fmt.Errorf("first checkpoint: %w", w.lastErr)
+	}
+
+	if err := w.openAppendLocked(); err != nil {
 		return err
 	}
-	w.appendMu.Unlock()
-	if w.ticker == nil {
-		w.scheduleCheckpoint()
+	if _, err := w.appendFile.Write(line.Bytes()); err != nil {
+		return err
 	}
+	if w.writing || time.Now().Before(w.retryAt) {
+		return nil
+	}
+	snap, err := w.swapLocked()
+	if err != nil {
+		w.checkpointFailedLocked(err) // the update itself is already in the log
+		return nil
+	}
+	covered := len(w.sealed)
+	go func() {
+		err := w.writeCheckpointAtomic(snap)
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		_ = w.finishLocked(covered, err)
+	}()
 	return nil
 }
 
-func (w *JsonSerializer[OC, JC]) scheduleCheckpoint() {
-	select {
-	case w.kick <- struct{}{}:
-	default:
-	}
-}
-
-func (w *JsonSerializer[OC, JC]) checkpointLoop() {
-	defer close(w.done)
-	for {
-		if w.ticker != nil {
-			select {
-			case <-w.stop:
-				return
-			case <-w.ticker.C:
-				w.runCheckpoint()
-			case <-w.kick:
-				w.runCheckpoint()
-			}
-		} else {
-			select {
-			case <-w.stop:
-				return
-			case <-w.kick:
-				w.runCheckpoint()
-			}
-		}
-	}
-}
-
-// runCheckpoint executes checkpoint with exponential backoff on failure.
-//
-// Backoff schedule: 1s, 2s, 4s, 8s, 16s, max 30s between retries.
-// During backoff, incremental appends continue normally (no data loss).
-// On success, backoff resets. Pending checkpoints reschedule via kick channel.
-//
-// If checkpoint fails repeatedly (e.g., disk full), backoff prevents tight retry loops
-// while allowing the system to continue appending. Recovery relies on replaying
-// accumulated JSONL segments when the issue resolves.
-func (w *JsonSerializer[OC, JC]) runCheckpoint() {
-	w.ckMu.Lock()
-	// Check if we're in backoff
-	if time.Now().Before(w.ckBackoffUntil) {
-		w.checkpointPending = true
-		w.ckMu.Unlock()
-		return
-	}
-	if w.checkpointBusy {
-		w.checkpointPending = true
-		w.ckMu.Unlock()
-		return
-	}
-	w.checkpointBusy = true
-	w.ckMu.Unlock()
-
-	err := w.doCheckpointRotateWriteDelete()
-
-	w.ckMu.Lock()
-	w.checkpointBusy = false
-	if err != nil {
-		w.ckFailures++
-		// Exponential backoff: 1s, 2s, 4s, 8s, max 30s
-		backoffSec := 1 << min(w.ckFailures-1, 4)
-		if backoffSec > 30 {
-			backoffSec = 30
-		}
-		w.ckBackoffUntil = time.Now().Add(time.Duration(backoffSec) * time.Second)
-		slog.Error("checkpoint failed, backing off", "err", err, "failures", w.ckFailures, "backoffSec", backoffSec)
-	} else {
-		w.ckFailures = 0
-		w.ckBackoffUntil = time.Time{}
-	}
-	pending := w.checkpointPending
-	w.checkpointPending = false
-	w.ckMu.Unlock()
-
-	if pending {
-		select {
-		case w.kick <- struct{}{}:
-		default:
-		}
-	}
-}
-
-// CheckpointSync performs rotate + snapshot + publish synchronously (explicit flush; normal path uses append-driven checkpoints).
-func (w *JsonSerializer[OC, JC]) CheckpointSync() error {
-	return w.doCheckpointRotateWriteDelete()
-}
-
-// doCheckpointRotateWriteDelete executes the 3-phase atomic checkpoint protocol:
-//
-// Phase 1 - Rotate: Close active .incremental.jsonl and rename to sealed segment
-//
-//	This freezes the current append log so new writes go to a fresh file
-//
-// Phase 2 - Snapshot: Lock Run, copy Jobs map, write full state to .json.tmp
-//
-//	Snapshot runs under Run.m lock but releases before fsync to avoid blocking
-//
-// Phase 3 - Publish: Atomic rename .json.tmp → .json, then delete sealed segments
-//
-//	The rename makes the checkpoint visible atomically; cleanup is safe after
-//
-// The entire operation holds appendMu to prevent JobUpdate from seeing nil appendFile
-// between rotate and reopen. This eliminates "json serializer closed" races.
-//
-// If any phase fails, sealed segments remain on disk and will be replayed on restart.
-func (w *JsonSerializer[OC, JC]) doCheckpointRotateWriteDelete() error {
-	// Single appendMu critical section from append file close through reopen so JobUpdate never observes a nil
-	// handle between rotate and recreate (that gap caused spurious "json serializer closed" races).
-	w.appendMu.Lock()
-	defer w.appendMu.Unlock()
-
-	sealedPath := sealedIncrementalPath(w.dir, w.stem, w.sealSeq+1)
-
+func (w *JsonSerializer[OC, JC]) openAppendLocked() error {
 	if w.appendFile != nil {
-		if err := w.appendFile.Close(); err != nil {
-			slog.Error("failed to close append file during checkpoint rotation", "err", err)
-		}
-		w.appendFile = nil
-	}
-	if _, err := os.Stat(w.appendPath); err == nil {
-		if err := os.Rename(w.appendPath, sealedPath); err != nil {
-			return fmt.Errorf("rotate append log: %w", err)
-		}
-		w.sealSeq++
-	}
-
-	snap := w.snapshotRun()
-	if err := w.writeCheckpointAtomic(snap); err != nil {
-		return err
-	}
-
-	if err := w.removeAllAppendArtifactsLocked(); err != nil {
-		return err
+		return nil
 	}
 	f, err := os.OpenFile(w.appendPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
@@ -617,43 +403,119 @@ func (w *JsonSerializer[OC, JC]) doCheckpointRotateWriteDelete() error {
 	return nil
 }
 
-func (w *JsonSerializer[OC, JC]) removeAllAppendArtifacts() error {
-	w.appendMu.Lock()
-	defer w.appendMu.Unlock()
-	return w.removeAllAppendArtifactsLocked()
-}
-
-func (w *JsonSerializer[OC, JC]) removeAllAppendArtifactsLocked() error {
-	// Remove incremental segment files under stem.
-	pattern := filepath.Join(w.dir, w.stem+".incremental*")
-	matches, err := filepath.Glob(pattern)
+// sealAppendLocked closes the active log and renames it to the next sealed segment. An empty log is reused.
+func (w *JsonSerializer[OC, JC]) sealAppendLocked() error {
+	fi, err := os.Stat(w.appendPath)
+	if os.IsNotExist(err) || (err == nil && fi.Size() == 0) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	for _, m := range matches {
-		if err := os.Remove(m); err != nil && !os.IsNotExist(err) {
-			return err
+	if w.appendFile != nil {
+		if err := w.appendFile.Close(); err != nil {
+			slog.Error("failed to close write log", "err", err)
 		}
+		w.appendFile = nil
 	}
-	w.sealSeq = 0
+	sealedPath := sealedIncrementalPath(w.dir, w.stem, w.sealSeq+1)
+	if err := os.Rename(w.appendPath, sealedPath); err != nil {
+		return fmt.Errorf("seal write log: %w", err)
+	}
+	w.sealed = append(w.sealed, sealedPath)
+	w.sealSeq++
 	return nil
 }
 
-func (w *JsonSerializer[OC, JC]) snapshotRun() Run[OC, JC] {
+// swapLocked copies the run and starts a new log. The copy covers every log in w.sealed. On success a
+// checkpoint is in progress and the caller must end it with finishLocked.
+func (w *JsonSerializer[OC, JC]) swapLocked() (*Run[OC, JC], error) {
+	if err := w.sealAppendLocked(); err != nil {
+		return nil, err
+	}
+	if err := w.openAppendLocked(); err != nil {
+		return nil, err
+	}
+	w.writing = true
+	return w.snapshotRun(), nil
+}
+
+// finishLocked ends a checkpoint that covers the oldest covered sealed logs, given the result of writing it.
+func (w *JsonSerializer[OC, JC]) finishLocked(covered int, err error) error {
+	w.writing = false
+	w.idle.Broadcast()
+	if err == nil {
+		w.hasBase = true
+		err = removeLogs(w.sealed[:covered])
+	}
+	if err != nil {
+		w.checkpointFailedLocked(err)
+		return err
+	}
+	w.sealed = w.sealed[covered:]
+	w.lastErr, w.backoff, w.retryAt = nil, 0, time.Time{}
+	return nil
+}
+
+func (w *JsonSerializer[OC, JC]) checkpointFailedLocked(err error) {
+	w.lastErr = err
+	w.backoff = min(max(w.backoff*2, time.Second), 16*time.Second)
+	w.retryAt = time.Now().Add(w.backoff)
+	slog.Error("checkpoint failed, backing off", "err", err, "backoff", w.backoff)
+}
+
+func (w *JsonSerializer[OC, JC]) waitIdleLocked() {
+	for w.writing {
+		w.idle.Wait()
+	}
+}
+
+// checkpointLocked waits for any checkpoint in progress, then writes one and waits for it. It releases w.mu
+// while writing.
+func (w *JsonSerializer[OC, JC]) checkpointLocked() error {
+	w.waitIdleLocked()
+	snap, err := w.swapLocked()
+	if err != nil {
+		return err
+	}
+	covered := len(w.sealed)
+	w.mu.Unlock()
+	err = w.writeCheckpointAtomic(snap)
+	w.mu.Lock()
+	return w.finishLocked(covered, err)
+}
+
+// CheckpointSync writes a full checkpoint and returns when it is on disk.
+func (w *JsonSerializer[OC, JC]) CheckpointSync() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.checkpointLocked()
+}
+
+func removeLogs(paths []string) error {
+	for _, p := range paths {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *JsonSerializer[OC, JC]) snapshotRun() *Run[OC, JC] {
 	w.run.m.Lock()
 	defer w.run.m.Unlock()
 	jobs := make(map[string]Job[JC], len(w.run.Jobs))
 	for k, v := range w.run.Jobs {
 		jobs[k] = v
 	}
-	return Run[OC, JC]{
+	return &Run[OC, JC]{
 		Name:    w.run.Name,
 		Jobs:    jobs,
 		Overall: w.run.Overall,
 	}
 }
 
-func (w *JsonSerializer[OC, JC]) writeCheckpointAtomic(run Run[OC, JC]) error {
+func (w *JsonSerializer[OC, JC]) writeCheckpointAtomic(run *Run[OC, JC]) error {
 	tmpPath := w.checkpointPath + ".tmp"
 	dir := filepath.Dir(w.checkpointPath)
 	if err := os.MkdirAll(dir, 0600); err != nil {
@@ -687,49 +549,44 @@ func (w *JsonSerializer[OC, JC]) writeCheckpointAtomic(run Run[OC, JC]) error {
 // Deserialize reloads checkpoint + JSONL segments from disk and replaces the store's live [Run] (same
 // pointer the processor must use with [Processor.Exec] so appends snapshot the right in-memory state).
 func (w *JsonSerializer[OC, JC]) Deserialize() (*Run[OC, JC], error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.waitIdleLocked()
 	run, _, err := w.loadCheckpointAndReplay()
 	if err != nil {
 		return nil, err
 	}
-	run.Init()
 	w.run = run
 	return run, nil
 }
 
-// Close stops the background checkpoint worker, performs a final [JsonSerializer.CheckpointSync] so
-// the live run is written atomically to the main checkpoint file and all JSONL segment files are
-// removed, then closes the active append handle. Always call Close after processing completes or when
-// handling SIGINT/SIGTERM so on-disk state is fully merged after a clean shutdown.
 var _ Serializer[any, any] = (*JsonSerializer[any, any])(nil)
 
+// Close waits for any checkpoint in progress, writes a final one, and closes the write log. It writes
+// nothing if the run has no jobs and was never saved. Call it after processing completes or on
+// SIGINT/SIGTERM.
 func (w *JsonSerializer[OC, JC]) Close() error {
-	if w.ticker != nil {
-		w.ticker.Stop()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return nil
 	}
-	close(w.stop)
-	<-w.done
+	w.closed = true
+	w.waitIdleLocked()
 
-	if err := w.CheckpointSync(); err != nil {
-		w.appendMu.Lock()
-		if w.appendFile != nil {
-			closeErr := w.appendFile.Close()
-			w.appendFile = nil
-			w.appendMu.Unlock()
-			if closeErr != nil {
-				return fmt.Errorf("final checkpoint on close: %w (also failed to close append file: %v)", err, closeErr)
-			}
-		} else {
-			w.appendMu.Unlock()
+	w.run.m.Lock()
+	save := w.hasBase || len(w.run.Jobs) > 0
+	w.run.m.Unlock()
+
+	var err error
+	if save {
+		if err = w.checkpointLocked(); err != nil {
+			err = fmt.Errorf("final checkpoint on close: %w", err)
 		}
-		return fmt.Errorf("final checkpoint on close: %w", err)
 	}
-
-	w.appendMu.Lock()
-	defer w.appendMu.Unlock()
 	if w.appendFile != nil {
-		err := w.appendFile.Close()
+		err = errors.Join(err, w.appendFile.Close())
 		w.appendFile = nil
-		return err
 	}
-	return nil
+	return err
 }
