@@ -308,7 +308,7 @@ func (w *JsonSerializer[OC, JC]) loadCheckpointAndReplay() (*Run[OC, JC], uint64
 	}
 	if _, err := os.Stat(w.appendPath); err == nil {
 		if err := replayJSONLFile(w.appendPath, run, maxLineBytes); err != nil {
-			return nil, 0, fmt.Errorf("replay %s: %w", w.appendPath, err)
+			return nil, 0, fmt.Errorf("replay active append log: %w", err)
 		}
 	}
 
@@ -377,15 +377,6 @@ func parseSealedSeq(base string) (uint64, bool) {
 	return n, true
 }
 
-type jsonlRecord[JC any] struct {
-	V    int     `json:"v"`
-	Op   string  `json:"op"`
-	Job  Job[JC] `json:"job"`
-	More bool    `json:"more,omitempty"` // the next line belongs to the same batch
-}
-
-// replayJSONLFile applies the log to run. A line that does not parse, or a batch whose last line is missing,
-// is an error: the files are left as they are so someone can inspect and repair them.
 func replayJSONLFile[OC, JC any](path string, run *Run[OC, JC], maxLineBytes int) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -395,7 +386,6 @@ func replayJSONLFile[OC, JC any](path string, run *Run[OC, JC], maxLineBytes int
 	sc := bufio.NewScanner(f)
 	buf := make([]byte, 0, 64<<10)
 	sc.Buffer(buf, maxLineBytes)
-	var batch []Job[JC]
 	lineNum := 0
 	for sc.Scan() {
 		lineNum++
@@ -403,41 +393,32 @@ func replayJSONLFile[OC, JC any](path string, run *Run[OC, JC], maxLineBytes int
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		rec, err := parseJSONLLine[JC](line)
-		if err != nil {
+		if err := applyJSONLLine[OC, JC](line, run); err != nil {
 			return fmt.Errorf("line %d: %w", lineNum, err)
 		}
-		batch = append(batch, rec.Job)
-		if rec.More {
-			continue
-		}
-		for _, job := range batch {
-			run.UpdateJob(job)
-		}
-		batch = batch[:0]
 	}
-	if err := sc.Err(); err != nil {
-		return err
-	}
-	if len(batch) > 0 {
-		return fmt.Errorf("incomplete batch at end of file: lines %d-%d (first job %q) are marked \"more\" but the batch's last line is missing",
-			lineNum-len(batch)+1, lineNum, batch[0].Id)
-	}
-	return nil
+	return sc.Err()
 }
 
-func parseJSONLLine[JC any](line []byte) (jsonlRecord[JC], error) {
-	var rec jsonlRecord[JC]
+func applyJSONLLine[OC, JC any](line []byte, run *Run[OC, JC]) error {
+	var rec struct {
+		V   int     `json:"v"`
+		Op  string  `json:"op"`
+		Job Job[JC] `json:"job"`
+	}
 	if err := json.Unmarshal(line, &rec); err != nil {
-		return rec, err
+		return err
 	}
 	if rec.V != jsonlRecordVersion {
-		return rec, fmt.Errorf("unsupported JSONL record version %d", rec.V)
+		return fmt.Errorf("unsupported JSONL record version %d", rec.V)
 	}
-	if rec.Op != "job" {
-		return rec, fmt.Errorf("unknown op %q", rec.Op)
+	switch rec.Op {
+	case "job":
+		run.UpdateJob(rec.Job)
+	default:
+		return fmt.Errorf("unknown op %q", rec.Op)
 	}
-	return rec, nil
+	return nil
 }
 
 // materializeCleanIncremental writes a checkpoint from current memory and removes all incremental
@@ -461,19 +442,19 @@ func (w *JsonSerializer[OC, JC]) openAppend() error {
 	return nil
 }
 
-// JobUpdate appends the jobs to the write log, one JSON object per line (hot path), as one batch with one
-// write and one fsync. Every line but the last is marked "more", so replay can tell when a crash cut the
-// batch short. When no checkpoint timer is set it also schedules an asynchronous full checkpoint, after
-// [appendMu] is released so the checkpoint goroutine never blocks on the append lock.
+// JobUpdate appends one JSON object per line (hot path), all jobs in one write and one fsync, and schedules
+// an asynchronous full checkpoint when the append succeeds (coalesced with other work). scheduleCheckpoint
+// runs after [appendMu] is released so the checkpoint goroutine never blocks on the append lock.
 func (w *JsonSerializer[OC, JC]) JobUpdate(jobs ...Job[JC]) error {
-	if len(jobs) == 0 {
-		return nil
-	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	for i, job := range jobs {
-		rec := jsonlRecord[JC]{V: jsonlRecordVersion, Op: "job", Job: job, More: i < len(jobs)-1}
+	for _, job := range jobs {
+		rec := struct {
+			V   int     `json:"v"`
+			Op  string  `json:"op"`
+			Job Job[JC] `json:"job"`
+		}{V: jsonlRecordVersion, Op: "job", Job: job}
 		if err := enc.Encode(rec); err != nil {
 			return err
 		}

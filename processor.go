@@ -402,7 +402,6 @@ func (p *Processor[AC, OC, JC]) updateStatus() {
 // persistAfterCompletion appends one record per touched job; [JsonSerializer] schedules checkpoints internally after appends.
 func (p *Processor[AC, OC, JC]) persistAfterCompletion(r *Run[OC, JC], completed Return[JC]) error {
 	jobs := make([]Job[JC], 0, 1+len(completed.KickRequests))
-	jobs = append(jobs, completed.Job)
 	for idx, kr := range completed.KickRequests {
 		jobs = append(jobs, Job[JC]{
 			Id:          fmt.Sprintf("%s->%d", completed.Job.Id, idx),
@@ -411,6 +410,8 @@ func (p *Processor[AC, OC, JC]) persistAfterCompletion(r *Run[OC, JC], completed
 			StateErrors: map[string][]string{},
 		})
 	}
+	// The parent goes last: if a crash loses any of its kicks, it is not recorded as done and kicks again.
+	jobs = append(jobs, completed.Job)
 	return p.serializer.JobUpdate(jobs...)
 }
 
