@@ -354,6 +354,7 @@ type cloneJC struct {
 	When   *time.Time
 	Client *cloneInner `json:"-"`
 	Self   *cloneJC    `json:",omitempty"`
+	cache  map[string]int
 }
 
 func TestCloneContext(t *testing.T) {
@@ -365,10 +366,13 @@ func TestCloneContext(t *testing.T) {
 		Any:    map[string]any{"list": []any{"v"}},
 		When:   &now,
 		Client: &cloneInner{},
+		cache:  map[string]int{"c": 1},
 	}
 	got := cloneContext(orig)
 	require.Equal(t, orig, got)
 	require.Same(t, orig.Client, got.Client, "fields that are not persisted stay shared")
+	got.cache["c"] = 2
+	require.Equal(t, 2, orig.cache["c"], "unexported fields keep their original value")
 
 	got.M["a"] = 2
 	got.Nested["x"][0].Tags["t"] = 2

@@ -5,10 +5,20 @@ import (
 	"reflect"
 )
 
-// cloneContext copies the maps, slices and pointers in a job context that JSON persistence would read, so
-// an Exec function can change them in place while the saved copy of the same job is being written.
+// cloneContext gives an Exec function its own copy of a job context.
 //
-// Left shared: unexported fields, fields tagged json:"-", and structs with their own MarshalJSON.
+// Assigning a struct in Go does not copy the maps, slices and pointers inside it. Without this, Exec and
+// Run.Jobs would use the same map, and Exec writing to it while a full checkpoint encodes it to JSON would
+// crash the program.
+//
+// Only data the JSON encoder reads needs copying. These keep their original value:
+//   - unexported fields and fields tagged json:"-", because they are never written to JSON. They often hold
+//     things that must not be copied, such as a client or a database handle.
+//   - types with their own MarshalJSON, such as time.Time, because we can't know what is safe to copy inside
+//     them. If one holds a map, Exec must replace the map instead of changing it in place.
+//
+// maps.Clone and slices.Clone copy only the top level, and common deep-copy packages leave unexported fields
+// empty in the copy, which would lose them between states.
 func cloneContext[JC any](c JC) JC {
 	v := reflect.ValueOf(&c).Elem()
 	v.Set(cloneValue(v, map[cloneKey]reflect.Value{}))
@@ -22,8 +32,8 @@ type cloneKey struct {
 
 var jsonMarshalerType = reflect.TypeOf((*json.Marshaler)(nil)).Elem()
 
-// cloneValue returns a copy of v. seen maps pointers and maps to their copies, which keeps aliases aliased
-// and stops at cycles.
+// cloneValue returns a deep copy of v. seen records the pointers and maps already copied, so two fields that
+// point to the same thing still do in the copy, and a value that points to itself does not loop forever.
 func cloneValue(v reflect.Value, seen map[cloneKey]reflect.Value) reflect.Value {
 	switch v.Kind() {
 	case reflect.Interface:
@@ -98,6 +108,7 @@ func cloneElems(v reflect.Value, seen map[cloneKey]reflect.Value) {
 	}
 }
 
+// isOpaque reports whether t is a struct with its own MarshalJSON, which is kept as is.
 func isOpaque(t reflect.Type) bool {
 	return t.Kind() == reflect.Struct && (t.Implements(jsonMarshalerType) || reflect.PointerTo(t).Implements(jsonMarshalerType))
 }
