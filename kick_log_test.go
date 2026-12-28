@@ -8,7 +8,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -135,29 +134,4 @@ func TestJsonSerializer_CorruptLogLineFailsToOpen(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(path), "run.incremental.jsonl"), []byte("{\"v\":1,\"op\n"), 0600))
 	_, _, err := NewJsonSerializer[MyOverallContext, MyJobContext](path)
 	require.Error(t, err)
-}
-
-func TestRun_AddJobPanicsDuringExecButKicksWork(t *testing.T) {
-	t.Parallel()
-
-	r := NewRun[MyOverallContext, MyJobContext]("guard", MyOverallContext{})
-	r.AddJob(MyJobContext{})
-
-	states := kickStates(2)
-	kick := states[0].Exec
-	states[0].Exec = func(ctx context.Context, ac MyAppContext, oc MyOverallContext, jc MyJobContext) (MyJobContext, string, []KickRequest[MyJobContext], error) {
-		assert.PanicsWithValue(t, addJobDuringRunMessage, func() { r.AddJob(jc) })
-		assert.PanicsWithValue(t, addJobDuringRunMessage, func() { r.AddJobWithState(jc, "child") })
-		return kick(ctx, ac, oc, jc)
-	}
-	p, err := NewProcessor(MyAppContext{}, states, &NilSerializer[MyOverallContext, MyJobContext]{}, nil)
-	require.NoError(t, err)
-	require.NoError(t, p.Exec(context.Background(), r))
-	require.Len(t, r.Jobs, 3)
-
-	r.AddJob(MyJobContext{})
-	require.Len(t, r.Jobs, 4, "adding between runs is allowed")
-	p, err = NewProcessor(MyAppContext{}, states, &NilSerializer[MyOverallContext, MyJobContext]{}, nil)
-	require.NoError(t, err)
-	require.NoError(t, p.Exec(context.Background(), r))
 }

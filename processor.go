@@ -297,9 +297,6 @@ func (p *Processor[AC, OC, JC]) init() {
 func (p *Processor[AC, OC, JC]) Exec(ctx context.Context, r *Run[OC, JC]) error {
 	p.init()
 
-	r.setRunning(true)
-	defer r.setRunning(false)
-
 	if p.stateStorage.allJobsAreTerminal(r) {
 		// Send one status update so that if there are listeners they can render the correct values
 		for _, job := range r.Jobs {
