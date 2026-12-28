@@ -17,6 +17,15 @@ type Run[OC any, JC any] struct {
 	Jobs    map[string]Job[JC] // Map of jobs, where keys are job ids and values are Job states
 	Overall OC                 // Overall overall state that is usful to all jobs, basically context for the overall batch
 	m       sync.Mutex         // Mutex used for indexing operations
+	running bool               // True while a Processor is executing this run; guarded by m
+}
+
+const addJobDuringRunMessage = "jorb: AddJob/AddJobWithState called while the run is executing; return a KickRequest from Exec instead"
+
+func (r *Run[OC, JC]) setRunning(running bool) {
+	r.m.Lock()
+	defer r.m.Unlock()
+	r.running = running
 }
 
 // NewRun creates a new Run instance with the given name and overall context
@@ -64,9 +73,15 @@ func (r *Run[OC, JC]) UpdateJob(j Job[JC]) {
 	r.Jobs[j.Id] = j.UpdateLastEvent()
 }
 
+// AddJobWithState adds a job in the given state. Call it before [Processor.Exec]; it panics while the
+// run is executing. To add jobs from inside a state's Exec, return a [KickRequest].
 func (r *Run[OC, JC]) AddJobWithState(jc JC, state string) {
 	r.m.Lock()
 	defer r.m.Unlock()
+
+	if r.running {
+		panic(addJobDuringRunMessage)
+	}
 
 	id := generateJobID()
 	// Ensure uniqueness (extremely unlikely to collide, but handle it)
@@ -88,7 +103,7 @@ func (r *Run[OC, JC]) AddJobWithState(jc JC, state string) {
 	r.Jobs[id] = j.UpdateLastEvent()
 }
 
-// Add a job to the pool, this shouldn't be called once it's running
+// AddJob adds a job in [TRIGGER_STATE_NEW]. Like [Run.AddJobWithState], it panics while the run is executing.
 func (r *Run[OC, JC]) AddJob(jc JC) {
 	r.AddJobWithState(jc, TRIGGER_STATE_NEW)
 }

@@ -297,6 +297,9 @@ func (p *Processor[AC, OC, JC]) init() {
 func (p *Processor[AC, OC, JC]) Exec(ctx context.Context, r *Run[OC, JC]) error {
 	p.init()
 
+	r.setRunning(true)
+	defer r.setRunning(false)
+
 	if p.stateStorage.allJobsAreTerminal(r) {
 		// Send one status update so that if there are listeners they can render the correct values
 		for _, job := range r.Jobs {
@@ -401,22 +404,17 @@ func (p *Processor[AC, OC, JC]) updateStatus() {
 
 // persistAfterCompletion appends one record per touched job; [JsonSerializer] schedules checkpoints internally after appends.
 func (p *Processor[AC, OC, JC]) persistAfterCompletion(r *Run[OC, JC], completed Return[JC]) error {
-	w := p.serializer
-	if err := w.JobUpdate(completed.Job); err != nil {
-		return err
-	}
+	jobs := make([]Job[JC], 0, 1+len(completed.KickRequests))
+	jobs = append(jobs, completed.Job)
 	for idx, kr := range completed.KickRequests {
-		kJob := Job[JC]{
+		jobs = append(jobs, Job[JC]{
 			Id:          fmt.Sprintf("%s->%d", completed.Job.Id, idx),
 			C:           kr.C,
 			State:       kr.State,
 			StateErrors: map[string][]string{},
-		}
-		if err := w.JobUpdate(kJob); err != nil {
-			return err
-		}
+		})
 	}
-	return nil
+	return p.serializer.JobUpdate(jobs...)
 }
 
 func (p *Processor[AC, OC, JC]) shutdown() {
