@@ -171,12 +171,8 @@ func (s stateStorage[AC, OC, JC]) runJob(job Job[JC]) {
 
 func (s stateStorage[AC, OC, JC]) queueJob(job Job[JC]) {
 	s.stateStatusMap[job.State].Waiting += 1
-	// Since we pull queued jobs from the end of the slice, we should put new jobs at the front
-	// to ensure fairness (jobs that come later only get processed after already waiting jobs)
-	// If this was in the hot loop (happening thousands of times per second), the memory re-alloc here wouldn't be great
-	// However, typically work involved in state transitions is 4+ orders of magnitude lower than the actual work
-	// being done, so the simplicity is preferred compared to some sort of more elegant resizing ring buffer
-	s.stateWaitingJobsMap[job.State] = append([]Job[JC]{job}, s.stateWaitingJobsMap[job.State]...)
+	// First in, first out, so jobs that come later only get processed after already waiting jobs.
+	s.stateWaitingJobsMap[job.State] = append(s.stateWaitingJobsMap[job.State], job)
 }
 
 func (s stateStorage[AC, OC, JC]) completeJob(job Job[JC]) {
@@ -215,13 +211,14 @@ func (s stateStorage[AC, OC, JC]) runNextWaitingJob(state string) {
 	s.stateStatusMap[state].Executing -= 1
 
 	// There are no waiting jobs for the state, so we have nothing to queue
-	waitingJobCount := len(s.stateWaitingJobsMap[state])
-	if waitingJobCount == 0 {
+	if len(s.stateWaitingJobsMap[state]) == 0 {
 		return
 	}
 
-	job := s.stateWaitingJobsMap[state][waitingJobCount-1]
-	s.stateWaitingJobsMap[state] = s.stateWaitingJobsMap[state][0 : waitingJobCount-1]
+	waiting := s.stateWaitingJobsMap[state]
+	job := waiting[0]
+	waiting[0] = Job[JC]{} // let the job be garbage collected while the array is still in use
+	s.stateWaitingJobsMap[state] = waiting[1:]
 	s.stateStatusMap[job.State].Waiting -= 1
 
 	s.runJob(job)
