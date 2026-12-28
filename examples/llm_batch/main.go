@@ -3,7 +3,7 @@
 // per-attempt timeout, bounded retries, and a checkpoint so you can Ctrl-C and
 // rerun to resume where it stopped.
 //
-// It ships with a fake model that throttles randomly so it runs offline. Swap
+// It ships with a fake model capped at 60 requests/s so it runs offline. Swap
 // fakeModel for a client of your provider's SDK (Anthropic, OpenAI, Gemini, a
 // local server) and map its 429 / "overloaded" errors to errRateLimited.
 //

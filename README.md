@@ -43,6 +43,11 @@ func complete(ctx context.Context, app App, oc Overall, jc Job) (Job, string, []
 
 store, run, _ := jorb.NewJsonSerializer[Overall, Job]("batch.state.json") // restores the last run, if any
 defer store.Close()
+if len(run.Jobs) == 0 { // nothing to resume: start a new batch
+    for _, prompt := range prompts {
+        run.AddJobWithState(Job{Prompt: prompt}, "complete")
+    }
+}
 p, _ := jorb.NewProcessor(App{Model: client}, states, store, &jorb.NilStatusListener{})
 p.Exec(ctx, run) // returns when every job is in a terminal state
 ```
