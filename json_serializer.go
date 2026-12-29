@@ -2,7 +2,12 @@
 //
 // The run lives in a state file (run.json). Rewriting that file on every job update would be slow, so each
 // update is added to the end of a log instead, and the whole state file is rewritten in the background. A
-// restart reads the state file and then applies whatever is in the logs.
+// start after a crash reads the state file and then applies the updates in the log.
+//
+// A full write of the state file takes a while, and updates that arrive meanwhile have to go somewhere. They are
+// not in the file being written, so they need a log that stays when the write is done. That is why a full write
+// renames the current log to the old log and starts a new current log. The old log only exists while a full
+// write is running, or after a crash during one.
 //
 // Files, for a state file called run.json:
 //
@@ -10,12 +15,12 @@
 //   - run.json.tmp: a full write that has not finished. One left by a crash is never read, and the next full
 //     write replaces it.
 //   - run.incremental.jsonl: the current log, one line per job update
-//   - run.incremental.sealed.000001.jsonl: the old log. It holds the updates made before the running full
-//     write started, and is deleted once that write has finished.
+//   - run.incremental.sealed.000001.jsonl: the old log, with the updates from before the running full write. It
+//     is deleted once that write has finished.
 //
 // What can be lost: once JobUpdate returns, the operating system has the update, so it survives this program
 // crashing or being killed. Two cases are not covered. Until the first full write has finished there is no
-// state file, so a restart begins an empty run. And logs are not synced to the drive, so a power cut can
+// state file, so a restart begins an empty run. And the log is not synced to the drive, so a power cut can
 // lose updates made since the last full write.
 
 package jorb
@@ -34,27 +39,32 @@ import (
 	"sync"
 )
 
-const jsonlRecordVersion = 1
+// logLineVersion is the version of the log line format this code writes and reads. It is not the version of jorb.
+const logLineVersion = 1
 
 type jsonSerializerConfig struct {
-	// MaxReplayLineBytes caps individual JSONL line size during replay (default 256MB if zero).
-	// Increase for large job contexts; decrease to limit memory usage on constrained systems.
+	// MaxReplayLineBytes is the longest log line that can be read. 0 means 256MB.
 	MaxReplayLineBytes int
 }
 
-// jsonlRecord is one line of the log. JobUpdate writes it and applyJSONLLine reads it back. Runs are resumed
-// across versions of jorb, so changing its fields breaks files people already have.
-type jsonlRecord[JC any] struct {
-	V   int     `json:"v"`
-	Op  string  `json:"op"`
+// logLine is one line of the log. JobUpdate writes it and applyLogLine reads it back. Runs are resumed across
+// versions of jorb, so changing its fields breaks files people already have.
+type logLine[JC any] struct {
+	// V is the version of this line format, always logLineVersion. A line with any other version, or none, makes
+	// opening the run fail.
+	V int `json:"v"`
+	// Op says what the line does. The only one is "job": add the job to the run, or replace the one with its ID.
+	Op string `json:"op"`
+	// Job is the whole job as it was after the update, not just what changed.
 	Job Job[JC] `json:"job"`
 }
 
-// savedRun is what the state file holds: a [Run] with its jobs already encoded. It must have the same fields.
+// savedRun is what the state file holds: a [Run] with its jobs already encoded. The file is read back into a Run,
+// so the field names must be the same.
 type savedRun[OC any] struct {
-	Name    string
-	Jobs    map[string]json.RawMessage
-	Overall OC
+	Name    string                     // the run's name
+	Jobs    map[string]json.RawMessage // the JSON of each whole job, by job ID
+	Overall OC                         // the run's overall context, encoded when the file is written
 }
 
 // encodeJob returns the JSON of job. The log and the state file both use it.
@@ -76,124 +86,128 @@ var errSerializerClosed = errors.New("json serializer closed")
 // holds the whole run in the background.
 // Construct with [NewJsonSerializer]; the returned *Run must be the same instance passed to [Processor.Exec].
 type JsonSerializer[OC, JC any] struct {
-	checkpointPath string
-	dir            string
-	stem           string
-	appendPath     string // the current log
-	oldAppendPath  string // the old log, see startCheckpoint
+	stateFilePath  string // the state file, such as run.json
+	currentLogPath string // the log that updates are added to
+	oldLogPath     string // where startFullWrite moves the current log
 
-	cfg jsonSerializerConfig
+	cfg jsonSerializerConfig // limits for reading the log, all at their defaults
 
-	run *Run[OC, JC]
+	run *Run[OC, JC] // the run being saved, the same one the program uses
 
-	// ckMu is held for the whole of a full write, so only one runs at a time.
-	// When both locks are needed, ckMu is taken first. JobUpdate is the exception: it only tries ckMu and
-	// never waits for it.
-	ckMu sync.Mutex
+	// fullWriteMu is held for the whole of a full write, so only one runs at a time.
+	// When both locks are needed, fullWriteMu is taken first. JobUpdate is the exception: it only tries
+	// fullWriteMu and never waits for it.
+	fullWriteMu sync.Mutex
 
-	// appendMu guards the fields below. It is never held while the state file is being written, so a full
-	// write does not hold up job updates.
-	appendMu   sync.Mutex
-	appendFile *os.File // the current log, nil until the first job update
+	// logMu guards the fields below. It is never held while the state file is being written, so a full write
+	// does not hold up job updates.
+	logMu      sync.Mutex
+	currentLog *os.File // the open current log, nil until the first job update
 	stopErr    error    // once set, nothing more is written and every write returns this error
 }
 
-// incrementalStemPaths works out where the logs go: next to the state file, named after it.
-// For .../run.json the stem is "run" and the current log is .../run.incremental.jsonl.
-func incrementalStemPaths(checkpointPath string) (dir, stem, appendPath string) {
-	dir = filepath.Dir(checkpointPath)
-	base := filepath.Base(checkpointPath)
-	ext := filepath.Ext(base)
-	if ext != "" {
-		stem = strings.TrimSuffix(base, ext)
-	} else {
-		stem = base
-	}
-	appendPath = filepath.Join(dir, stem+".incremental.jsonl")
-	return dir, stem, appendPath
+// logPaths returns where the logs of a state file go: next to it and named after it. For .../run.json they are
+// .../run.incremental.jsonl and .../run.incremental.sealed.000001.jsonl.
+func logPaths(stateFilePath string) (currentLog, oldLog string) {
+	withoutExt := strings.TrimSuffix(stateFilePath, filepath.Ext(stateFilePath))
+	return withoutExt + ".incremental.jsonl", withoutExt + ".incremental.sealed.000001.jsonl"
 }
 
-// NewJsonSerializer reads the state file at checkpointPath and returns the run saved in it, plus the
-// serializer that keeps saving that run. If there is no state file, the run is empty and the caller should
-// add its jobs.
+// NewJsonSerializer opens the run saved in the state file at checkpointPath, and returns it with the serializer
+// that keeps saving it. If there is no state file, the run is empty and the caller should add its jobs.
 //
-// If the last process stopped without calling Close, the job updates it logged after its last full write are
-// applied too, so the run continues from the last update. It returns an error, and leaves the state file and
-// logs as they are, if any of them can't be read.
+// If the last process stopped without calling Close, the run continues from the last job update it saved. If
+// any of its files can't be read, NewJsonSerializer returns an error and leaves them all as they are.
 func NewJsonSerializer[OC, JC any](checkpointPath string) (*JsonSerializer[OC, JC], *Run[OC, JC], error) {
-	dir, stem, appendPath := incrementalStemPaths(checkpointPath)
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(checkpointPath), 0700); err != nil {
 		return nil, nil, err
 	}
+	w := &JsonSerializer[OC, JC]{stateFilePath: checkpointPath}
+	w.currentLogPath, w.oldLogPath = logPaths(checkpointPath)
+	if err := w.recoverRun(); err != nil {
+		return nil, nil, err
+	}
+	return w, w.run, nil
+}
 
-	w := &JsonSerializer[OC, JC]{
-		checkpointPath: checkpointPath,
-		dir:            dir,
-		stem:           stem,
-		appendPath:     appendPath,
-		oldAppendPath:  filepath.Join(dir, stem+".incremental.sealed.000001.jsonl"),
-	}
-
-	logs, err := w.listLogs()
+// recoverRun loads the run at startup and leaves only the state file on disk, with everything in it. It works
+// like a full write:
+//
+//  1. Read the state file, then apply the old log and the current log to the run in memory.
+//  2. Write that run to the .tmp file.
+//  3. Rename the .tmp file over the state file.
+//  4. Delete the old log.
+//  5. Delete the current log.
+//
+// It may be killed at any point, any number of times. The next start always gets the same run:
+//
+//   - Before step 3, the state file and the logs are as they were, and a .tmp file is never read.
+//   - After step 3, the state file has every update, and both logs are still there. Applying them again changes
+//     nothing: each line holds a whole job, and the last line for a job is what the state file already has.
+//   - After step 4, the same goes for the current log. The old log must go first: applied without the current
+//     log, it would put jobs back to an earlier step.
+//   - After step 5, only the state file is left.
+//
+// Without logs there is nothing to do after step 1. Without a state file the run is empty and the logs are only
+// deleted: they have the jobs that were updated, but not the ones still waiting, so they don't make a run.
+func (w *JsonSerializer[OC, JC]) recoverRun() error {
+	logs, err := w.leftoverLogs()
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
-	run, found, err := w.readStateFileAndLogs(logs)
+	run, found, err := w.readRun(logs)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
 	w.run = run
 
-	// Clear out the logs, so this process starts with none. Their updates are in memory now, so save those to
-	// the state file first. With no state file the logs belong to a run that can't be resumed.
 	if found && len(logs) > 0 {
 		snap, err := w.snapshotRun()
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
-		if err := w.writeCheckpointAtomic(snap); err != nil {
-			return nil, nil, err
+		if err := w.writeStateFile(snap); err != nil {
+			return err
 		}
 	}
 	for _, path := range logs {
-		// Oldest first: if we are killed partway, the next start applies the logs that are left, and an older
-		// log without the newer one would put jobs back to an earlier step.
 		if err := os.Remove(path); err != nil {
-			return nil, nil, err
+			return err
 		}
 	}
-
-	return w, run, nil
+	return nil
 }
 
-// listLogs returns the logs on disk, oldest first. There can be more than one old log, because versions up to
-// v0.0.18 numbered them and could leave several.
-func (w *JsonSerializer[OC, JC]) listLogs() ([]string, error) {
-	entries, err := os.ReadDir(w.dir) // sorted by name, which is also the order of the zero-padded numbers
+// leftoverLogs returns the logs that are on disk, in the order to apply them: the old log, then the current log.
+//
+// Versions of jorb up to v0.0.18 could leave several old logs, numbered from 000001. They are all returned, lowest
+// number first.
+func (w *JsonSerializer[OC, JC]) leftoverLogs() ([]string, error) {
+	dir := filepath.Dir(w.stateFilePath)
+	entries, err := os.ReadDir(dir) // sorted by name, so the numbers are in order
 	if err != nil {
 		return nil, err
 	}
+	oldLogPrefix := strings.TrimSuffix(filepath.Base(w.oldLogPath), "000001.jsonl")
 	var logs []string
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), w.stem+".incremental.sealed.") && strings.HasSuffix(e.Name(), ".jsonl") {
-			logs = append(logs, filepath.Join(w.dir, e.Name()))
+		if strings.HasPrefix(e.Name(), oldLogPrefix) && strings.HasSuffix(e.Name(), ".jsonl") {
+			logs = append(logs, filepath.Join(dir, e.Name()))
 		}
 	}
-	// The current log is newer than every old one.
-	if _, err := os.Stat(w.appendPath); err == nil {
-		logs = append(logs, w.appendPath)
+	if _, err := os.Stat(w.currentLogPath); err == nil {
+		logs = append(logs, w.currentLogPath)
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
 	return logs, nil
 }
 
-// readStateFileAndLogs reads the state file and applies the updates in logs to it, in order. If there is no
-// state file it returns an empty run and found is false. It changes nothing on disk.
-func (w *JsonSerializer[OC, JC]) readStateFileAndLogs(logs []string) (run *Run[OC, JC], found bool, err error) {
-	data, err := os.ReadFile(w.checkpointPath)
+// readRun reads the state file and applies the updates in logs to it, in order. If there is no state file it
+// returns an empty run and found is false. It changes nothing on disk.
+func (w *JsonSerializer[OC, JC]) readRun(logs []string) (run *Run[OC, JC], found bool, err error) {
+	data, err := os.ReadFile(w.stateFilePath)
 	if os.IsNotExist(err) {
-		// Logs alone don't make a run: they only have the jobs that were updated, not the ones still waiting.
 		var oc OC
 		run = NewRun[OC, JC]("default", oc)
 		run.encoded = map[string]json.RawMessage{}
@@ -204,7 +218,7 @@ func (w *JsonSerializer[OC, JC]) readStateFileAndLogs(logs []string) (run *Run[O
 	}
 	run = &Run[OC, JC]{encoded: map[string]json.RawMessage{}}
 	if err := json.Unmarshal(data, run); err != nil {
-		return nil, false, fmt.Errorf("read %s: %w", w.checkpointPath, err)
+		return nil, false, fmt.Errorf("read %s: %w", w.stateFilePath, err)
 	}
 	run.Init()
 
@@ -213,16 +227,16 @@ func (w *JsonSerializer[OC, JC]) readStateFileAndLogs(logs []string) (run *Run[O
 		maxLineBytes = 256 << 20 // 256MB default
 	}
 	for _, path := range logs {
-		if err := replayJSONLFile(path, run, maxLineBytes); err != nil {
+		if err := applyLog(path, run, maxLineBytes); err != nil {
 			return nil, false, fmt.Errorf("replay %s: %w", path, err)
 		}
 	}
 	return run, true, nil
 }
 
-// replayJSONLFile applies every job update in one log to run, in the order they were written. Any line that
+// applyLog applies every job update in one log to run, in the order they were written. Any line that
 // can't be read is an error that gives its line number, because skipping it would silently lose an update.
-func replayJSONLFile[OC, JC any](path string, run *Run[OC, JC], maxLineBytes int) error {
+func applyLog[OC, JC any](path string, run *Run[OC, JC], maxLineBytes int) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -238,42 +252,43 @@ func replayJSONLFile[OC, JC any](path string, run *Run[OC, JC], maxLineBytes int
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		if err := applyJSONLLine[OC, JC](line, run); err != nil {
+		if err := applyLogLine[OC, JC](line, run); err != nil {
 			return fmt.Errorf("line %d: %w", lineNum, err)
 		}
 	}
 	return sc.Err()
 }
 
-// applyJSONLLine applies the job update in one line of a log to run.
-func applyJSONLLine[OC, JC any](line []byte, run *Run[OC, JC]) error {
-	var rec jsonlRecord[JC]
+// applyLogLine applies the job update in one line of a log to run. The job keeps the LastUpdate it was saved with.
+func applyLogLine[OC, JC any](line []byte, run *Run[OC, JC]) error {
+	var rec logLine[JC]
 	if err := json.Unmarshal(line, &rec); err != nil {
 		return err
 	}
-	if rec.V != jsonlRecordVersion {
-		return fmt.Errorf("unsupported JSONL record version %d", rec.V)
+	if rec.V != logLineVersion {
+		return fmt.Errorf("unsupported log line version %d", rec.V)
 	}
 	switch rec.Op {
 	case "job":
-		run.UpdateJob(rec.Job)
+		run.Jobs[rec.Job.Id] = rec.Job
 	default:
 		return fmt.Errorf("unknown op %q", rec.Op)
 	}
 	return nil
 }
 
-// openAppendIfNotOpen opens the current log, creating it if needed, and keeps it open for later updates.
-// The caller must hold appendMu.
-func (w *JsonSerializer[OC, JC]) openAppendIfNotOpen() error {
-	if w.appendFile != nil {
+// openCurrentLog opens the current log if it is not open yet, creating it if needed, and keeps it open for later
+// updates.
+// The caller must hold logMu.
+func (w *JsonSerializer[OC, JC]) openCurrentLog() error {
+	if w.currentLog != nil {
 		return nil
 	}
-	f, err := os.OpenFile(w.appendPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	f, err := os.OpenFile(w.currentLogPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	w.appendFile = f
+	w.currentLog = f
 	return nil
 }
 
@@ -282,20 +297,20 @@ func (w *JsonSerializer[OC, JC]) openAppendIfNotOpen() error {
 //
 // It adds the jobs to the log, in the order given, and returns without waiting for the state file. If no full
 // write is running, it also starts one in the background, so while jobs keep finishing the state file is
-// rewritten over and over and the logs stay short.
+// rewritten over and over and the log stays short.
 //
 // An error means saving has stopped for good: this and every later call fails, and the caller must stop
 // running jobs, because their progress can't be saved. A background full write has no caller to report to, so
 // its error comes back from the next call here, or from Close.
 func (w *JsonSerializer[OC, JC]) JobUpdate(jobs ...Job[JC]) error {
-	w.appendMu.Lock()
-	defer w.appendMu.Unlock()
+	w.logMu.Lock()
+	defer w.logMu.Unlock()
 	if w.stopErr != nil {
 		return w.stopErr
 	}
 
 	// Add the jobs to the log in one write. From here on they survive this program being killed.
-	if err := w.openAppendIfNotOpen(); err != nil {
+	if err := w.openCurrentLog(); err != nil {
 		return w.stop(fmt.Errorf("open log: %w", err))
 	}
 	var lines bytes.Buffer
@@ -305,12 +320,12 @@ func (w *JsonSerializer[OC, JC]) JobUpdate(jobs ...Job[JC]) error {
 		if err != nil {
 			return w.stop(err)
 		}
-		fmt.Fprintf(&lines, `{"v":%d,"op":"job","job":%s}`+"\n", jsonlRecordVersion, data) // a jsonlRecord
+		fmt.Fprintf(&lines, `{"v":%d,"op":"job","job":%s}`+"\n", logLineVersion, data) // a logLine
 		encoded[i] = data
 	}
 	// A failed write can leave half a line at the end of the log. It stays there for someone to look at, and the
 	// next start fails on it.
-	if _, err := w.appendFile.Write(lines.Bytes()); err != nil {
+	if _, err := w.currentLog.Write(lines.Bytes()); err != nil {
 		return w.stop(fmt.Errorf("write to log: %w", err))
 	}
 
@@ -322,30 +337,30 @@ func (w *JsonSerializer[OC, JC]) JobUpdate(jobs ...Job[JC]) error {
 	}
 	w.run.m.Unlock()
 
-	// ckMu is taken while a full write is running. Leave that write to finish: the jobs are in the log, and the
-	// first update after it finishes starts the next one.
-	if !w.ckMu.TryLock() {
+	// fullWriteMu is taken while a full write is running. Leave that write to finish: the jobs are in the log, and
+	// the first update after it finishes starts the next one.
+	if !w.fullWriteMu.TryLock() {
 		return nil
 	}
 
-	// Take a snapshot and start a new log while we still hold appendMu, so no update can fall between the two.
-	snap, err := w.startCheckpoint()
+	// Take a snapshot and start a new log while we still hold logMu, so no update can fall between the two.
+	snap, err := w.startFullWrite()
 	if err != nil {
-		w.ckMu.Unlock()
+		w.fullWriteMu.Unlock()
 		return err
 	}
 
-	// Writing the snapshot to disk is the slow part, so it happens in the background. ckMu stays locked until it is
-	// done.
+	// Writing the snapshot to disk is the slow part, so it happens in the background. fullWriteMu stays locked
+	// until it is done.
 	go func() {
-		defer w.ckMu.Unlock()
-		_ = w.finishCheckpoint(snap) // it also records the error, for the next call to return
+		defer w.fullWriteMu.Unlock()
+		_ = w.finishFullWrite(snap) // it also records the error, for the next call to return
 	}()
 	return nil
 }
 
 // stop records why saving stopped and returns it. If saving had already stopped, it keeps and returns the first
-// error, so every later write reports what went wrong first. The caller must hold appendMu.
+// error, so every later write reports what went wrong first. The caller must hold logMu.
 func (w *JsonSerializer[OC, JC]) stop(err error) error {
 	if w.stopErr == nil {
 		w.stopErr = err
@@ -353,21 +368,22 @@ func (w *JsonSerializer[OC, JC]) stop(err error) error {
 	return w.stopErr
 }
 
-// checkpoint does one full write from start to finish. The caller must hold ckMu.
-func (w *JsonSerializer[OC, JC]) checkpoint() error {
-	w.appendMu.Lock()
-	snap, err := w.startCheckpoint()
-	w.appendMu.Unlock()
+// fullWrite does one full write from start to finish. The caller must hold fullWriteMu.
+func (w *JsonSerializer[OC, JC]) fullWrite() error {
+	w.logMu.Lock()
+	snap, err := w.startFullWrite()
+	w.logMu.Unlock()
 	if err != nil {
 		return err
 	}
-	return w.finishCheckpoint(snap)
+	return w.finishFullWrite(snap)
 }
 
-// startCheckpoint is the quick first half of a full write: it takes a snapshot of the run and starts a new log.
-// Every update in the old log is also in the snapshot, so the old log can go once the snapshot is on disk.
-// The caller must hold ckMu and appendMu, and pass the snapshot to finishCheckpoint.
-func (w *JsonSerializer[OC, JC]) startCheckpoint() (*savedRun[OC], error) {
+// startFullWrite is the quick first half of a full write: it takes a snapshot of the run, makes the current log the
+// old log, and starts a new current log. Every update in the old log is also in the snapshot, so the old log
+// can go once the snapshot is on disk.
+// The caller must hold fullWriteMu and logMu, and pass the snapshot to finishFullWrite.
+func (w *JsonSerializer[OC, JC]) startFullWrite() (*savedRun[OC], error) {
 	if w.stopErr != nil {
 		return nil, w.stopErr
 	}
@@ -375,37 +391,37 @@ func (w *JsonSerializer[OC, JC]) startCheckpoint() (*savedRun[OC], error) {
 	if err != nil {
 		return nil, w.stop(err)
 	}
-	// The current log becomes the old log. That name is free: the last full write deleted its old log, or it
-	// failed and we never get here. There is no current log if no job has been updated yet.
-	if w.appendFile != nil {
-		if err := w.appendFile.Close(); err != nil {
+	// The name of the old log is free: the last full write deleted its old log, or it failed and we never get here.
+	// There is no current log if no job has been updated yet.
+	if w.currentLog != nil {
+		if err := w.currentLog.Close(); err != nil {
 			return nil, w.stop(fmt.Errorf("close log: %w", err))
 		}
-		w.appendFile = nil
-		if err := os.Rename(w.appendPath, w.oldAppendPath); err != nil {
-			return nil, w.stop(fmt.Errorf("set old log aside: %w", err))
+		w.currentLog = nil
+		if err := os.Rename(w.currentLogPath, w.oldLogPath); err != nil {
+			return nil, w.stop(fmt.Errorf("rename current log to old log: %w", err))
 		}
 	}
-	if err := w.openAppendIfNotOpen(); err != nil {
+	if err := w.openCurrentLog(); err != nil {
 		return nil, w.stop(fmt.Errorf("start new log: %w", err))
 	}
 	return snap, nil
 }
 
-// finishCheckpoint is the slow second half of a full write: it writes the snapshot to the state file, then deletes
+// finishFullWrite is the slow second half of a full write: it writes the snapshot to the state file, then deletes
 // the old log. If the write fails, both logs stay on disk for the next start to apply.
-// The caller must hold ckMu but not appendMu, so that updates can be logged in the meantime.
-func (w *JsonSerializer[OC, JC]) finishCheckpoint(snap *savedRun[OC]) error {
-	err := w.writeCheckpointAtomic(snap)
+// The caller must hold fullWriteMu but not logMu, so that updates can be logged in the meantime.
+func (w *JsonSerializer[OC, JC]) finishFullWrite(snap *savedRun[OC]) error {
+	err := w.writeStateFile(snap)
 	if err == nil {
-		err = os.Remove(w.oldAppendPath)
+		err = os.Remove(w.oldLogPath)
 		if os.IsNotExist(err) { // there was nothing in the log when this write started
 			err = nil
 		}
 	}
 	if err != nil {
-		w.appendMu.Lock()
-		defer w.appendMu.Unlock()
+		w.logMu.Lock()
+		defer w.logMu.Unlock()
 		return w.stop(fmt.Errorf("write state file: %w", err))
 	}
 	return nil
@@ -425,11 +441,11 @@ func (w *JsonSerializer[OC, JC]) snapshotRun() (*savedRun[OC], error) {
 	return &savedRun[OC]{Name: w.run.Name, Jobs: maps.Clone(w.run.encoded), Overall: w.run.Overall}, nil
 }
 
-// writeCheckpointAtomic writes snap to the state file. It writes a .tmp file and renames it over the state file
-// at the end, so a crash at any point leaves either the previous state file or the new one, never half of one.
-func (w *JsonSerializer[OC, JC]) writeCheckpointAtomic(snap *savedRun[OC]) error {
-	tmpPath := w.checkpointPath + ".tmp"
-	dir := filepath.Dir(w.checkpointPath)
+// writeStateFile writes snap to the state file. It writes a .tmp file and renames it over the state file at the end,
+// so a crash at any point leaves either the previous state file or the new one, never half of one.
+func (w *JsonSerializer[OC, JC]) writeStateFile(snap *savedRun[OC]) error {
+	tmpPath := w.stateFilePath + ".tmp"
+	dir := filepath.Dir(w.stateFilePath)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
@@ -451,26 +467,26 @@ func (w *JsonSerializer[OC, JC]) writeCheckpointAtomic(snap *savedRun[OC]) error
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, w.checkpointPath); err != nil {
+	if err := os.Rename(tmpPath, w.stateFilePath); err != nil {
 		return err
 	}
-	slog.Debug("checkpoint written", "file", w.checkpointPath)
+	slog.Debug("state file written", "file", w.stateFilePath)
 	return nil
 }
 
-// Deserialize reads the run back from disk, including the logs, and saves that run from now on instead of the
-// one it had. Pass the returned run to [Processor.Exec].
+// Deserialize reads the run back from disk, including the updates still in a log, and saves that run from now on
+// instead of the one it had. Pass the returned run to [Processor.Exec].
 func (w *JsonSerializer[OC, JC]) Deserialize() (*Run[OC, JC], error) {
 	// Hold both locks so that no file is renamed or deleted while we read.
-	w.ckMu.Lock()
-	defer w.ckMu.Unlock()
-	w.appendMu.Lock()
-	defer w.appendMu.Unlock()
-	logs, err := w.listLogs()
+	w.fullWriteMu.Lock()
+	defer w.fullWriteMu.Unlock()
+	w.logMu.Lock()
+	defer w.logMu.Unlock()
+	logs, err := w.leftoverLogs()
 	if err != nil {
 		return nil, err
 	}
-	run, _, err := w.readStateFileAndLogs(logs)
+	run, _, err := w.readRun(logs)
 	if err != nil {
 		return nil, err
 	}
@@ -481,27 +497,27 @@ func (w *JsonSerializer[OC, JC]) Deserialize() (*Run[OC, JC], error) {
 var _ Serializer[any, any] = (*JsonSerializer[any, any])(nil)
 
 // Close writes the whole run to the state file one last time and closes the log. Call it when the processor is
-// done, or on SIGINT/SIGTERM. If the program is killed before it gets here, the next start applies the logs
-// instead. It is safe to call twice, even at the same time: the second call waits for the first and returns the
-// same result.
+// done, or on SIGINT/SIGTERM. If the program is killed before it gets here, the next start applies the updates
+// in the log instead. It is safe to call twice, even at the same time: the second call waits for the first and
+// returns the same result.
 //
 // If saving had already stopped because of an error, Close writes nothing and returns that error.
 func (w *JsonSerializer[OC, JC]) Close() error {
-	w.ckMu.Lock() // waits for a running full write
-	defer w.ckMu.Unlock()
+	w.fullWriteMu.Lock() // waits for a running full write
+	defer w.fullWriteMu.Unlock()
 
 	// A state file with no jobs would look like a saved run at the next start, so don't create one.
 	if w.hasSomethingToSave() {
-		_ = w.checkpoint() // an error is also kept in stopErr, which is checked below
+		_ = w.fullWrite() // an error is also kept in stopErr, which is checked below
 	}
 
-	w.appendMu.Lock()
-	defer w.appendMu.Unlock()
-	if w.appendFile != nil {
-		// Closing can't lose anything: updates that came in during the last full write are in the log on disk,
+	w.logMu.Lock()
+	defer w.logMu.Unlock()
+	if w.currentLog != nil {
+		// Closing can't lose anything: updates that came in during the last full write are in the current log,
 		// and the next start applies them.
-		_ = w.appendFile.Close()
-		w.appendFile = nil
+		_ = w.currentLog.Close()
+		w.currentLog = nil
 	}
 	if w.stopErr == nil {
 		w.stopErr = errSerializerClosed // later updates fail instead of going nowhere
@@ -519,6 +535,6 @@ func (w *JsonSerializer[OC, JC]) hasSomethingToSave() bool {
 	if len(w.run.Jobs) > 0 {
 		return true
 	}
-	_, err := os.Stat(w.checkpointPath)
+	_, err := os.Stat(w.stateFilePath)
 	return err == nil
 }

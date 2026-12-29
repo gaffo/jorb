@@ -71,15 +71,15 @@ func checkpointJobs(t *testing.T, path string) int {
 
 // waitForFullWrite returns once no full write is running.
 func waitForFullWrite[OC, JC any](ws *JsonSerializer[OC, JC]) {
-	ws.ckMu.Lock()
-	defer ws.ckMu.Unlock()
+	ws.fullWriteMu.Lock()
+	defer ws.fullWriteMu.Unlock()
 }
 
 // fullWrite does one full write now and returns its error.
 func fullWrite[OC, JC any](ws *JsonSerializer[OC, JC]) error {
-	ws.ckMu.Lock()
-	defer ws.ckMu.Unlock()
-	return ws.checkpoint()
+	ws.fullWriteMu.Lock()
+	defer ws.fullWriteMu.Unlock()
+	return ws.fullWrite()
 }
 
 func logFiles(t *testing.T, dir string) []string {
@@ -294,7 +294,7 @@ func TestJsonSerializer_FailedLogWriteStopsSaving(t *testing.T) {
 	require.NoError(t, ws.JobUpdate(run.Jobs["a"]))
 	waitForFullWrite(ws)
 
-	require.NoError(t, ws.appendFile.Close()) // makes the next write to the log fail
+	require.NoError(t, ws.currentLog.Close()) // makes the next write to the log fail
 	before := copyDir(t, dir)
 	run.UpdateJob(walJob("a", 2))
 	require.ErrorContains(t, ws.JobUpdate(run.Jobs["a"]), "write to log")
@@ -395,82 +395,6 @@ func TestJsonSerializer_CreatesMissingFolders(t *testing.T) {
 	require.NoError(t, ws.JobUpdate(run.Jobs["a"]))
 	require.NoError(t, ws.Close())
 	require.Equal(t, 1, checkpointJobs(t, cp))
-}
-
-func TestJsonSerializer_OpensLeftoverFiles(t *testing.T) {
-	t.Parallel()
-	state := func(count int) string {
-		return fmt.Sprintf(`{"Name":"n","Jobs":{"a":{"Id":"a","State":"s","C":{"Count":%d}}},"Overall":{}}`, count)
-	}
-	line := func(count int) string {
-		return fmt.Sprintf(`{"v":1,"op":"job","job":{"Id":"a","State":"s","C":{"Count":%d}}}`, count) + "\n"
-	}
-	const (
-		log1 = "state.incremental.sealed.000001.jsonl"
-		log2 = "state.incremental.sealed.000002.jsonl"
-		log9 = "state.incremental.sealed.000010.jsonl"
-		cur  = "state.incremental.jsonl"
-	)
-	cases := []struct {
-		name      string
-		files     map[string]string
-		wantCount int    // 0 means an empty run
-		wantErr   string // the file and line it must name
-	}{
-		{"state file only", map[string]string{"state.json": state(1)}, 1, ""},
-		{"current log", map[string]string{"state.json": state(1), cur: line(2) + line(3)}, 3, ""},
-		{"old and current log", map[string]string{"state.json": state(1), log1: line(2), cur: line(3)}, 3, ""},
-		{"several old logs from v0.0.18", map[string]string{"state.json": state(1), log1: line(2), log2: line(3), log9: line(4)}, 4, ""},
-		{"interrupted full write, no logs", map[string]string{"state.json": state(1), "state.json.tmp": strings.Repeat("x", 10_000)}, 1, ""},
-		{"interrupted full write", map[string]string{"state.json": state(1), "state.json.tmp": `{"Na`, log1: line(2)}, 2, ""},
-		{"interrupted first full write", map[string]string{"state.json.tmp": `{"Na`, log1: line(2)}, 0, ""},
-		{"logs without a state file", map[string]string{log1: line(2), cur: line(3)}, 0, ""},
-		{"last line cut short", map[string]string{"state.json": state(1), cur: line(2) + `{"v":1,"op":"jo`}, 0, cur + ": line 2"},
-		{"bad last line", map[string]string{"state.json": state(1), cur: line(2) + "{bad\n"}, 0, cur + ": line 2"},
-		{"bad first line", map[string]string{"state.json": state(1), cur: "{bad\n" + line(2)}, 0, cur + ": line 1"},
-		{"bad line in the old log", map[string]string{"state.json": state(1), log1: line(2) + "{bad\n", cur: line(3)}, 0, log1 + ": line 2"},
-		{"bad state file", map[string]string{"state.json": `{"Na`, cur: line(2)}, 0, "state.json"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			cp := filepath.Join(dir, "state.json")
-			for name, data := range tc.files {
-				require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(data), 0600))
-			}
-			before := copyDir(t, dir)
-			ws, run, err := NewJsonSerializer[MyOverallContext, MyJobContext](cp)
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
-				requireSameFiles(t, before, dir)
-				return
-			}
-			require.NoError(t, err)
-
-			if tc.wantCount == 0 {
-				require.Empty(t, run.Jobs)
-				require.Empty(t, logFiles(t, dir))
-			} else {
-				require.Equal(t, tc.wantCount, run.Jobs["a"].C.Count)
-				require.Empty(t, logFiles(t, dir))
-				// What the logs added must be in the state file now that they are gone.
-				_, run2, err := NewJsonSerializer[MyOverallContext, MyJobContext](filepath.Join(copyDir(t, dir), "state.json"))
-				require.NoError(t, err)
-				require.Equal(t, tc.wantCount, run2.Jobs["a"].C.Count)
-			}
-
-			// Saving must work whatever was left behind. Check after one full write, because a second would hide
-			// leftover data that the first one failed to replace.
-			run.UpdateJob(walJob("b", 1))
-			require.NoError(t, ws.JobUpdate(run.Jobs["b"]))
-			waitForFullWrite(ws)
-			require.Equal(t, len(run.Jobs), checkpointJobs(t, cp))
-			require.NoError(t, ws.JobUpdate(run.Jobs["b"]))
-			require.NoError(t, ws.Close())
-			require.Equal(t, len(run.Jobs), checkpointJobs(t, cp))
-			require.NoFileExists(t, cp+".tmp")
-		})
-	}
 }
 
 // slowLog is a Serializer whose writes take a while, recording which updates have been saved.

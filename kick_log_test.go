@@ -122,9 +122,9 @@ func TestJsonSerializer_CutLogNeverLosesKicks(t *testing.T) {
 	r.AddJob(MyJobContext{})
 	p, err := NewProcessor(MyAppContext{}, kickStates(kicks, STATE_DONE), ws, nil)
 	require.NoError(t, err)
-	ws.ckMu.Lock() // no full write can start, so the log keeps every line
+	ws.fullWriteMu.Lock() // no full write can start, so the log keeps every line
 	err = p.Exec(context.Background(), r)
-	ws.ckMu.Unlock()
+	ws.fullWriteMu.Unlock()
 	require.NoError(t, err)
 
 	full, err := os.ReadFile(filepath.Join(dir, "run.incremental.jsonl"))
@@ -135,7 +135,7 @@ func TestJsonSerializer_CutLogNeverLosesKicks(t *testing.T) {
 	for cut := 0; cut <= len(full); cut++ {
 		require.NoError(t, os.WriteFile(cutPath, full[:cut], 0600))
 		got := NewRun[MyOverallContext, MyJobContext]("cut", MyOverallContext{})
-		err := replayJSONLFile(cutPath, got, 1<<20)
+		err := applyLog(cutPath, got, 1<<20)
 
 		atLineEnd := cut == 0 || full[cut-1] == '\n' || full[cut] == '\n'
 		if !atLineEnd {
@@ -150,6 +150,6 @@ func TestJsonSerializer_CutLogNeverLosesKicks(t *testing.T) {
 		}
 	}
 	complete := NewRun[MyOverallContext, MyJobContext]("full", MyOverallContext{})
-	require.NoError(t, replayJSONLFile(filepath.Join(dir, "run.incremental.jsonl"), complete, 1<<20))
+	require.NoError(t, applyLog(filepath.Join(dir, "run.incremental.jsonl"), complete, 1<<20))
 	require.Len(t, complete.Jobs, kicks+1)
 }

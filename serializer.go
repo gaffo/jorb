@@ -1,7 +1,7 @@
 package jorb
 
-// Serializer is how [Processor] records job updates between checkpoints. [JsonSerializer] implements it
-// with append-only JSONL; checkpoints are scheduled internally.
+// Serializer is how [Processor] saves job updates. [JsonSerializer] saves them to files; [NilSerializer] doesn't
+// save them.
 type Serializer[OC any, JC any] interface {
 	// JobUpdate saves the current state of one or more jobs. The processor calls it each time a job finishes
 	// a state, passing the jobs it kicked followed by the job itself.
