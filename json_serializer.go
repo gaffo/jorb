@@ -449,8 +449,8 @@ func (w *JsonSerializer[OC, JC]) Close() error {
 	w.appendMu.Lock()
 	defer w.appendMu.Unlock()
 	if w.appendFile != nil {
-		// Closing can't lose anything: the log is empty after a full write, and otherwise there is an error to
-		// return already.
+		// Closing can't lose anything: updates that came in during the last full write are in the log on disk,
+		// and the next start applies them.
 		_ = w.appendFile.Close()
 		w.appendFile = nil
 	}

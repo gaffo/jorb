@@ -3,13 +3,13 @@ package jorb
 import (
 	"encoding/json"
 	"reflect"
+	"sync"
 )
 
-// cloneContext copies a job context so a full write can save the job while Exec is changing it.
-// Anything that isn't written to JSON is not copied, nor are types with their own MarshalJSON.
-//
-// A job context is plain data. Things that jobs share, such as a client or a lock, belong in the app context,
-// or in a field tagged json:"-". Anywhere else, each Exec would get its own copy of them.
+// cloneContext copies a job context, so a full write can save the copy while Exec changes the original.
+// Unexported fields and fields tagged json:"-" are not copied: whatever they point to is shared with the
+// original. A MarshalJSON that reads them can crash the program if Exec changes them at the same time, unless
+// the type guards them with its own lock.
 func cloneContext[JC any](c JC) JC {
 	v := reflect.ValueOf(&c).Elem()
 	v.Set(cloneValue(v, map[cloneKey]reflect.Value{}))
@@ -21,10 +21,9 @@ type cloneKey struct {
 	typ reflect.Type
 }
 
-var jsonMarshalerType = reflect.TypeOf((*json.Marshaler)(nil)).Elem()
-
 // cloneValue returns a deep copy of v. seen records the pointers and maps already copied, so two fields that
-// point to the same thing still do in the copy, and a value that points to itself does not loop forever.
+// point to the same thing still do in the copy, and a pointer or map that leads back to itself does not loop
+// forever. A slice that contains itself does; JSON can't save one either.
 func cloneValue(v reflect.Value, seen map[cloneKey]reflect.Value) reflect.Value {
 	switch v.Kind() {
 	case reflect.Interface:
@@ -43,7 +42,7 @@ func cloneValue(v reflect.Value, seen map[cloneKey]reflect.Value) reflect.Value 
 			return out
 		}
 		if v.Kind() == reflect.Pointer {
-			if isOpaque(v.Type().Elem()) {
+			if locksItself(v.Type().Elem()) {
 				return v
 			}
 			out := reflect.New(v.Type().Elem())
@@ -74,9 +73,6 @@ func cloneValue(v reflect.Value, seen map[cloneKey]reflect.Value) reflect.Value 
 		cloneElems(out, seen)
 		return out
 	case reflect.Struct:
-		if isOpaque(v.Type()) {
-			return v
-		}
 		out := reflect.New(v.Type()).Elem()
 		out.Set(v)
 		cloneFields(out, seen)
@@ -110,7 +106,21 @@ func cloneElems(v reflect.Value, seen map[cloneKey]reflect.Value) {
 	}
 }
 
-// isOpaque reports whether t is a struct with its own MarshalJSON, which is kept as is.
-func isOpaque(t reflect.Type) bool {
-	return t.Kind() == reflect.Struct && (t.Implements(jsonMarshalerType) || reflect.PointerTo(t).Implements(jsonMarshalerType))
+var (
+	jsonMarshalerType = reflect.TypeOf((*json.Marshaler)(nil)).Elem()
+	lockerType        = reflect.TypeOf((*sync.Locker)(nil)).Elem()
+)
+
+// locksItself reports whether t is a struct with its own MarshalJSON and a lock. It is safe to write while Exec
+// changes it, but a copy would have a different lock for the same unexported data.
+func locksItself(t reflect.Type) bool {
+	if t.Kind() != reflect.Struct || !reflect.PointerTo(t).Implements(jsonMarshalerType) {
+		return false
+	}
+	for i := 0; i < t.NumField(); i++ {
+		if f := t.Field(i).Type; f.Implements(lockerType) || reflect.PointerTo(f).Implements(lockerType) {
+			return true
+		}
+	}
+	return false
 }

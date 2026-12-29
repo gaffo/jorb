@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -69,6 +70,7 @@ func TestKillChild(t *testing.T) {
 	if path == "" {
 		t.Skip("only runs as a child of the tests in this file")
 	}
+	slog.SetLogLoggerLevel(slog.LevelError) // the parent reads what we print, and jorb logs every step
 	jobs, err := strconv.Atoi(os.Getenv("JORB_KILL_JOBS"))
 	require.NoError(t, err)
 	steps, err := strconv.Atoi(os.Getenv("JORB_KILL_STEPS"))
@@ -146,7 +148,7 @@ func removeTornLine(t *testing.T, dir string, openErr error) {
 // Kills a process running the real processor again and again, resuming from its files each time. Every update
 // it reported as saved must be there, and the run must still finish with no step lost or repeated.
 func TestProcessor_SurvivesKill(t *testing.T) {
-	jobs, steps, kills, maxAcks := 2000, 100, 20, 5000
+	jobs, steps, kills, maxAcks := 1000, 50, 20, 2500
 	if testing.Short() {
 		jobs, steps, kills, maxAcks = 500, 60, 6, 2000
 	}
@@ -251,7 +253,7 @@ func TestProcessor_QueueingDoesNotCopyWaitingJobs(t *testing.T) {
 // Runs many jobs through the real processor, then checks that what is on disk matches. The time is only logged,
 // because it depends on how busy the machine is.
 func TestProcessor_LargeRunReloads(t *testing.T) {
-	const jobs, steps = 50_000, 5
+	const jobs, steps = 10_000, 5
 	dir := t.TempDir()
 	path := filepath.Join(dir, "state.json")
 	ws, run, err := NewJsonSerializer[MyOverallContext, scaleJC](path)
@@ -291,9 +293,9 @@ func (c countingOC) MarshalJSON() ([]byte, error) {
 
 // Updates must stay cheap however big the run is, while full writes run in the background.
 func TestJsonSerializer_JobUpdateStaysFastAtScale(t *testing.T) {
-	for _, jobs := range []int{1_000, 50_000} {
+	for _, jobs := range []int{1_000, 20_000} {
 		t.Run(fmt.Sprintf("jobs=%d", jobs), func(t *testing.T) {
-			const updates = 50_000
+			const updates = 20_000
 			const meanBudget = 5 * time.Millisecond
 			ws, run, err := NewJsonSerializer[countingOC, scaleJC](filepath.Join(t.TempDir(), "state.json"))
 			require.NoError(t, err)

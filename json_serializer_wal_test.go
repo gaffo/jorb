@@ -509,6 +509,71 @@ func TestProcessor_LogsUpdateBeforeNextStepStarts(t *testing.T) {
 	require.Zero(t, early.Load(), "steps started before the update that led to them was saved")
 }
 
+type indexedItem struct{ Count int }
+
+// indexedJC has an unexported map that points into Items, which is written to JSON.
+type indexedJC struct {
+	Items []*indexedItem
+	Step  int
+	index map[string]*indexedItem
+}
+
+func newIndexedJC() indexedJC {
+	item := &indexedItem{}
+	return indexedJC{Items: []*indexedItem{item}, index: map[string]*indexedItem{"a": item}}
+}
+
+// A change Exec makes through an unexported pointer must be saved, for added jobs and for kicked ones.
+func TestProcessor_SavesChangesMadeThroughUnexportedPointers(t *testing.T) {
+	t.Parallel()
+	const steps = 5
+	cp := filepath.Join(t.TempDir(), "state.json")
+	ws, run, err := NewJsonSerializer[MyOverallContext, indexedJC](cp)
+	require.NoError(t, err)
+	run.AddJobWithState(newIndexedJC(), "kick")
+	step := func(jc indexedJC) (indexedJC, string) {
+		jc.index["a"].Count++
+		if jc.Step++; jc.Step == steps {
+			return jc, "done"
+		}
+		return jc, "work"
+	}
+	states := []State[MyAppContext, MyOverallContext, indexedJC]{
+		{TriggerState: "kick", Concurrency: 1, Exec: func(_ context.Context, _ MyAppContext, _ MyOverallContext, jc indexedJC) (indexedJC, string, []KickRequest[indexedJC], error) {
+			jc, next := step(jc)
+			return jc, next, []KickRequest[indexedJC]{{C: newIndexedJC(), State: "work"}}, nil
+		}},
+		{TriggerState: "work", Concurrency: 2, Exec: func(_ context.Context, _ MyAppContext, _ MyOverallContext, jc indexedJC) (indexedJC, string, []KickRequest[indexedJC], error) {
+			jc, next := step(jc)
+			return jc, next, nil, nil
+		}},
+		{TriggerState: "done", Terminal: true},
+	}
+	p, err := NewProcessor(MyAppContext{}, states, ws, &NilStatusListener{})
+	require.NoError(t, err)
+	require.NoError(t, p.Exec(context.Background(), run))
+	require.NoError(t, ws.Close())
+
+	_, saved, err := NewJsonSerializer[MyOverallContext, indexedJC](cp)
+	require.NoError(t, err)
+	require.Len(t, saved.Jobs, 2)
+	for id, j := range saved.Jobs {
+		require.Equal(t, steps, j.C.Items[0].Count, id)
+	}
+}
+
+// lockedMap guards its map with its own lock, also while it is written to JSON.
+type lockedMap struct {
+	mu sync.Mutex
+	m  map[string]int
+}
+
+func (l *lockedMap) MarshalJSON() ([]byte, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return json.Marshal(l.m)
+}
+
 type cloneInner struct{ Tags map[string]int }
 
 type cloneBase struct {
@@ -522,6 +587,7 @@ type cloneJC struct {
 	Nested    map[string][]*cloneInner
 	Any       any
 	When      *time.Time
+	Locked    *lockedMap
 	Client    *cloneInner `json:"-"`
 	Self      *cloneJC    `json:",omitempty"`
 	cache     map[string]int
@@ -535,6 +601,7 @@ func TestCloneContext(t *testing.T) {
 		Nested: map[string][]*cloneInner{"x": {{Tags: map[string]int{"t": 1}}}},
 		Any:    map[string]any{"list": []any{"v"}},
 		When:   &now,
+		Locked: &lockedMap{m: map[string]int{"l": 1}},
 		Client: &cloneInner{},
 		cache:  map[string]int{"c": 1},
 
@@ -543,6 +610,8 @@ func TestCloneContext(t *testing.T) {
 	got := cloneContext(orig)
 	require.Equal(t, orig, got)
 	require.Same(t, orig.Client, got.Client, "fields that are not persisted stay shared")
+	require.Same(t, orig.Locked, got.Locked, "a copy would have its own lock for the same map")
+	require.NotSame(t, orig.When, got.When)
 	got.cache["c"] = 2
 	require.Equal(t, 2, orig.cache["c"], "unexported fields keep their original value")
 
@@ -597,7 +666,13 @@ func TestProcessor_ExecMayChangeMapsInPlace(t *testing.T) {
 	}
 }
 
+// ownJSON writes its own JSON, from an exported map.
+type ownJSON struct{ M map[string]string }
+
+func (o ownJSON) MarshalJSON() ([]byte, error) { return json.Marshal(map[string]any{"M": o.M}) }
+
 type dirtyJC struct {
+	Own    ownJSON
 	Map    map[string]string
 	Nested map[string][]string
 	Slice  []string
@@ -612,14 +687,14 @@ func TestProcessor_FullWriteHasNoDirtyReads(t *testing.T) {
 	ws, run, err := NewJsonSerializer[MyOverallContext, dirtyJC](cp)
 	require.NoError(t, err)
 	value := func(s string) dirtyJC {
-		return dirtyJC{Map: map[string]string{"k": s}, Nested: map[string][]string{"k": {s}}, Slice: []string{s}, Ptr: &s}
+		return dirtyJC{Own: ownJSON{map[string]string{"k": s}}, Map: map[string]string{"k": s}, Nested: map[string][]string{"k": {s}}, Slice: []string{s}, Ptr: &s}
 	}
 	run.AddJobWithState(value("clean"), "work")
 
 	halfway, release := make(chan struct{}), make(chan struct{})
 	states := []State[MyAppContext, MyOverallContext, dirtyJC]{
 		{TriggerState: "work", Concurrency: 1, Exec: func(_ context.Context, _ MyAppContext, _ MyOverallContext, jc dirtyJC) (dirtyJC, string, []KickRequest[dirtyJC], error) {
-			jc.Map["k"], jc.Nested["k"][0], jc.Slice[0], *jc.Ptr = "dirty", "dirty", "dirty", "dirty"
+			jc.Own.M["k"], jc.Map["k"], jc.Nested["k"][0], jc.Slice[0], *jc.Ptr = "dirty", "dirty", "dirty", "dirty", "dirty"
 			close(halfway)
 			<-release
 			return value("finished"), "done", nil, nil

@@ -329,8 +329,16 @@ func (p *Processor[AC, OC, JC]) process(ctx context.Context, r *Run[OC, JC], wg 
 		wg.Done()
 	}()
 
-	// Enqueue the jobs to start
-	for _, job := range r.Jobs {
+	// Enqueue the jobs to start. The run keeps a copy of each, see storeCopy.
+	jobs := make([]Job[JC], 0, len(r.Jobs))
+	r.m.Lock()
+	for id, job := range r.Jobs {
+		jobs = append(jobs, job)
+		job.C = cloneContext(job.C)
+		r.Jobs[id] = job
+	}
+	r.m.Unlock()
+	for _, job := range jobs {
 		p.stateStorage.processJob(job)
 	}
 
@@ -371,7 +379,7 @@ func (p *Processor[AC, OC, JC]) process(ctx context.Context, r *Run[OC, JC], wg 
 func (p *Processor[AC, OC, JC]) handleReturn(r *Run[OC, JC], completedJob Return[JC]) bool {
 	p.stateStorage.runNextWaitingJob(completedJob.PriorState)
 
-	r.UpdateJob(completedJob.Job)
+	storeCopy(r, completedJob.Job)
 	next := []Job[JC]{completedJob.Job}
 	for idx, kickRequest := range completedJob.KickRequests {
 		job := Job[JC]{
@@ -380,7 +388,7 @@ func (p *Processor[AC, OC, JC]) handleReturn(r *Run[OC, JC], completedJob Return
 			State:       kickRequest.State,
 			StateErrors: map[string][]string{},
 		}
-		r.UpdateJob(job)
+		storeCopy(r, job)
 		next = append(next, job)
 	}
 
@@ -393,6 +401,13 @@ func (p *Processor[AC, OC, JC]) handleReturn(r *Run[OC, JC], completedJob Return
 	}
 
 	return completedJob.PriorState != completedJob.Job.State || len(completedJob.KickRequests) > 0
+}
+
+// storeCopy puts a copy of job in the run. Exec keeps working on the original, so a full write can read the
+// run while Exec is changing the job.
+func storeCopy[OC, JC any](r *Run[OC, JC], job Job[JC]) {
+	job.C = cloneContext(job.C)
+	r.UpdateJob(job)
 }
 
 func (p *Processor[AC, OC, JC]) updateStatus() {
@@ -469,10 +484,9 @@ func (s *StateExec[AC, OC, JC]) Run() {
 // Exec, and result classification (timeout / error / success). The returned
 // Return is ready to send on the processor's return channel.
 func (s *StateExec[AC, OC, JC]) executeOne(j Job[JC]) Return[JC] {
-	// Job is passed by value but StateErrors and the job context can hold maps:
-	// clone so we don't race persistence reading r.Jobs.
+	// Job is passed by value but StateErrors is a map: clone so we don't race
+	// persistence reading r.Jobs.
 	j.StateErrors = cloneStateErrorsMap(j.StateErrors)
-	j.C = cloneContext(j.C)
 
 	s.applyRateLimit(j.Id)
 
