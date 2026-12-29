@@ -397,6 +397,13 @@ func (p *Processor[AC, OC, JC]) handleReturn(r *Run[OC, JC], completedJob Return
 	// new state, and on restart the parent runs again and kicks them all.
 	updated := append(kicked, completedJob.Job)
 
+	// Stop on a state that doesn't exist before saving anything, so that a corrected program can resume the run.
+	for _, job := range updated {
+		if _, ok := p.stateStorage.stateMap[job.State]; !ok {
+			log.Fatalf("Job %s has unknown state %q, aborting without saving it", job.Id, job.State)
+		}
+	}
+
 	r.updateJobs(updated)
 	// Save before starting any other job. JobUpdate reads these jobs, and a job that is started here may share data
 	// with them. Also, no step may start from an update that a crash could undo.

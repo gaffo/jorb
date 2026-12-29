@@ -51,13 +51,29 @@ func (r *Run[OC, JC]) startRunning() error {
 func (r *Run[OC, JC]) encodeJobs() error {
 	encoded := make(map[string]json.RawMessage, len(r.Jobs))
 	for id, job := range r.Jobs {
-		data, err := encodeJob(job)
+		data, err := encodeJSON(job)
 		if err != nil {
-			return err
+			return fmt.Errorf("encode job %s: %w", id, err)
 		}
 		encoded[id] = data
 	}
 	r.encoded = encoded
+	return nil
+}
+
+// keepEncoded stores the JSON of jobs that were just saved, all at once.
+func (r *Run[OC, JC]) keepEncoded(jobs []Job[JC], encoded []json.RawMessage) error {
+	r.m.Lock()
+	defer r.m.Unlock()
+	if r.encoded == nil {
+		// The program replaced the whole run, as in *run = *NewRun(...), so the other jobs were not encoded yet.
+		if err := r.encodeJobs(); err != nil {
+			return err
+		}
+	}
+	for i, job := range jobs {
+		r.encoded[job.Id] = encoded[i]
+	}
 	return nil
 }
 
