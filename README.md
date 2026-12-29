@@ -14,60 +14,141 @@ Typical uses:
 go get github.com/gaffo/jorb
 ```
 
-## Example: rate-limited batch with retries
+## Quick start
+
+This is [`examples/quickstart`](examples/quickstart/main.go), a complete program that calls a rate-limited API, retries, and resumes:
 
 ```go
-const maxAttempts = 5
+package main
 
-states := []jorb.State[App, Overall, Job]{
-    {
-        TriggerState: "complete",
-        Exec:         complete,
-        Concurrency:  32,
-        RateLimit:    jorb.NewAIMDRateLimiter(20, 1, 200), // start, min, max req/s
-        Timeout:      &jorb.Timeout{Duration: time.Minute, FailState: "failed"},
-    },
-    {TriggerState: "done", Terminal: true},
-    {TriggerState: "failed", Terminal: true},
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/gaffo/jorb"
+)
+
+const (
+	stateFile   = "quickstart.state.json"
+	maxAttempts = 5
+)
+
+// Every job starts in jorb.TRIGGER_STATE_NEW and ends in one of these.
+const (
+	stateDone     = "done"
+	stateFailed   = "failed"    // still a temporary error after maxAttempts tries
+	stateError    = "error"     // an error that trying again won't fix
+	stateTimedOut = "timed-out" // a call took too long
+)
+
+var errTooManyRequests = errors.New("429 too many requests")
+
+// App holds clients and other things the jobs share. It is not saved.
+type App struct {
+	Greet func(ctx context.Context, greeting, name string) (string, error)
 }
 
-func complete(ctx context.Context, app App, oc Overall, jc Job) (Job, string, []jorb.KickRequest[Job], error) {
-    answer, err := app.Model.Complete(ctx, jc.Prompt)
-    if isRateLimited(err) {
-        return jc, "complete", nil, &jorb.RateLimitError{Err: err} // lower the rate and retry
-    }
-    if err != nil {
-        jc.Attempts++
-        if jc.Attempts >= maxAttempts {
-            return jc, "failed", nil, err
-        }
-        return jc, "complete", nil, err // same state: retry
-    }
-    jc.Answer = answer
-    return jc, "done", nil, nil
+// Overall holds settings for the whole run. It is saved with the run.
+type Overall struct {
+	Greeting string
 }
 
-store, run, err := jorb.NewJsonSerializer[Overall, Job]("batch.state.json") // restores the last run, if any
-if err != nil {
-    log.Fatal(err)
+// Job holds the input, progress and result of one job. It is saved after every step.
+type Job struct {
+	Name     string
+	Attempts int
+	Result   string
 }
-defer store.Close()
-if len(run.Jobs) == 0 { // nothing to resume: start a new batch
-    for _, prompt := range prompts {
-        run.AddJobWithState(Job{Prompt: prompt}, "complete")
-    }
+
+func main() {
+	// jorb logs several lines per job at Info level. Only show warnings and errors.
+	slog.SetLogLoggerLevel(slog.LevelWarn)
+
+	// Ctrl-C cancels ctx, which makes Exec return.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	states := []jorb.State[App, Overall, Job]{
+		{
+			TriggerState: jorb.TRIGGER_STATE_NEW,
+			Exec:         greet,
+			Concurrency:  8,
+			RateLimit:    jorb.NewAIMDRateLimiter(20, 1, 200), // start, min and max calls per second
+			Timeout:      &jorb.Timeout{Duration: time.Minute, FailState: stateTimedOut},
+		},
+		{TriggerState: stateDone, Terminal: true},
+		{TriggerState: stateFailed, Terminal: true},
+		{TriggerState: stateError, Terminal: true},
+		{TriggerState: stateTimedOut, Terminal: true},
+	}
+
+	// If there is no state file, this is a new run. If there is one, resume the run saved in it.
+	_, err := os.Stat(stateFile)
+	newRun := errors.Is(err, os.ErrNotExist)
+
+	// The serializer saves the run as it goes. The run it returns is the saved one, or an empty one.
+	serializer, run, err := jorb.NewJsonSerializer[Overall, Job](stateFile)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if newRun {
+		run.Name = "greetings"
+		run.Overall = Overall{Greeting: "hello"}
+		for _, name := range []string{"ada", "grace", "linus"} {
+			run.AddJob(Job{Name: name})
+		}
+	}
+
+	app := App{Greet: func(ctx context.Context, greeting, name string) (string, error) {
+		return greeting + ", " + name, nil // call a real API here
+	}}
+	p, err := jorb.NewProcessor(app, states, serializer, &jorb.NilStatusListener{})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Exec returns when every job is in a terminal state, or early if ctx is canceled.
+	// Close the serializer after that, never while Exec is running.
+	execErr := p.Exec(ctx, run)
+	if err := serializer.Close(); err != nil {
+		log.Fatal(err)
+	}
+	if execErr != nil {
+		log.Fatal("stopped early, run again to resume: ", execErr)
+	}
+
+	for _, job := range run.Jobs {
+		fmt.Println(job.State, job.C.Result, job.StateErrors)
+	}
 }
-p, err := jorb.NewProcessor(App{Model: client}, states, store, &jorb.NilStatusListener{})
-if err != nil {
-    log.Fatal(err)
-}
-// Exec returns when every job is in a terminal state, or with ctx's error if ctx is canceled.
-if err := p.Exec(ctx, run); err != nil {
-    log.Print(err)
+
+// greet makes one call for one job, and picks the job's next state from how the call went.
+func greet(ctx context.Context, app App, overall Overall, job Job) (Job, string, []jorb.KickRequest[Job], error) {
+	job.Attempts++
+	result, err := app.Greet(ctx, overall.Greeting, job.Name)
+	switch {
+	case err == nil:
+		job.Result = result
+		return job, stateDone, nil, nil
+	case !errors.Is(err, errTooManyRequests):
+		return job, stateError, nil, err
+	case job.Attempts >= maxAttempts:
+		return job, stateFailed, nil, &jorb.RateLimitError{Err: err}
+	default:
+		// Going back to the same state is a retry. RateLimitError slows down the calls of all jobs.
+		return job, jorb.TRIGGER_STATE_NEW, nil, &jorb.RateLimitError{Err: err}
+	}
 }
 ```
 
-For a runnable version with a fake model, clone the repo and run `go run ./examples/llm_batch`. Ctrl-C it and run it again to see it resume.
+See [Best practices](#best-practices) for why it is built this way. For a bigger example, run `go run ./examples/llm_batch` in a clone of this repo, stop it with Ctrl-C, and run it again to see it resume.
 
 ## When to use jorb, and when not
 
@@ -105,7 +186,8 @@ OS.
 
 # More examples
 
-- [`examples/llm_batch`](examples/llm_batch/main.go): LLM batch with AIMD backoff, retries, timeouts, a single writer state, and resume.
+- [`examples/llm_batch`](examples/llm_batch/main.go): 1000 LLM prompts with AIMD backoff, capped retries, timeouts and resume.
+- [`examples/quickstart`](examples/quickstart/main.go): the program above.
 - [`examples/aimd`](examples/aimd/main.go): adaptive rate limiting on its own.
 - [`example_test.go`](example_test.go): small runnable examples (a basic workflow, fan-out with `KickRequest`, AIMD backoff), also shown on [pkg.go.dev](https://pkg.go.dev/github.com/gaffo/jorb#pkg-examples).
 - The tests in [`processor_test.go`](processor_test.go) cover most edge cases.
@@ -240,6 +322,59 @@ And returns:
 * optional []KickRequests - these are requests to span new jobs. This is how you fork a workflow. For instance if you get data from a table and you want to fire a lot of S3 fetches, use this.
 it's fine if you take the job that kicked everythign else and send it to a termainal state and do all the other work, or just re-use it as the first of many. Kicks will get a job ID that is ${parent_id}->${new_seq}.
 * error - This is logged on the job by state and will eventually have logic for retries and termination if there are too many
+
+# Best practices
+
+[`examples/llm_batch`](examples/llm_batch/main.go) is built this way. The [package documentation](https://pkg.go.dev/github.com/gaffo/jorb) explains them in more detail.
+
+## Put data in the right context
+* **AC:** clients and other things the jobs share. It is never saved, and many execs use it at once, so it must be safe for that.
+* **OC:** settings for the whole run. It is saved, and a resumed run gets the saved one. Don't change it while the run executes.
+* **JC:** one job's input, progress and results, as plain JSON data in exported fields. Change your copy and return it.
+
+## Name your states, and keep them small
+* Add jobs with `run.AddJob`, which starts them in `jorb.TRIGGER_STATE_NEW` (`"new"`).
+* Make the other state names constants. A job sent to a state that doesn't exist crashes the program.
+* Do one small step per state, like the git steps [above](#states). The state then tells you exactly where a job failed, and you can run that step again without repeating the ones before it.
+
+## Use the state file to decide between new and resume
+Check whether the state file exists before you call `NewJsonSerializer`. If it's missing, add your jobs. If it's there, you get the saved run with all its jobs, so don't add them again. To start over, delete the state file and the files next to it that share its name (`quickstart.state.*`).
+
+## Give every kind of error a place to go
+* **Temporary errors** (429, 503): return the same state to retry. Count every try in the JC, and move the job to a terminal state like `failed` after a few. jorb doesn't cap retries, and doesn't wait between them unless the state has a `RateLimit`.
+* **Anything else**, including errors you don't recognize: go straight to a separate terminal state like `error`. Don't loop on it.
+* **Rate limits:** wrap the error in `jorb.RateLimitError` so an `AIMDRateLimiter` slows down.
+* **Slow calls:** set a `Timeout` with its own `FailState`, pass `ctx` to the call and return its error. An exec that ignores `ctx` is not interrupted.
+
+Every error you return is kept in the job's `StateErrors`, under the state that returned it. The error alone doesn't move the job; the state you return does. The exception is a timeout, which goes to the `FailState`.
+
+## Re-run failures by editing the state file
+Find and replace the state of the jobs you want to run again:
+
+```sh
+sed -i.bak 's/"State":"failed"/"State":"new"/g' quickstart.state.json
+```
+
+* Only do this after the program exited cleanly. After a crash or a kill there can be a log of updates next to the state file, and the next start applies it over your edit. Run the program and stop it with Ctrl-C first.
+* The job keeps its count of tries. Reset that too if it should get all of them again.
+* To hold back a step, give its state both an `Exec` and `Terminal: true`. Jobs stop there until you run with `Terminal: false`.
+
+## Kick from one state only
+Return a `KickRequest` for each job you want to start. `AddJob` panics during a run.
+
+* Kicked jobs are numbered from 0 every time a job returns kicks, so kicking twice from the same job replaces the first set. Kick from one state, and not along with a retry.
+* After a crash the parent may kick the same jobs again, so they can run twice.
+
+## Read results from the run at the end
+Keep results in the JC and write your report from `run.Jobs` after `Exec` returns. Don't write a side file from an exec: it needs locking, and you get duplicates if the step runs twice.
+
+If a step has to change something outside, like sending an email or opening a CR, it can happen twice after a crash or a Ctrl-C. Check whether it was already done, or make sure twice is harmless.
+
+## Stop cleanly
+Cancel the context on Ctrl-C with `signal.NotifyContext`, let `Exec` return, then call `Close()`. Never call `Close()` while `Exec` is running. Steps that were still running are not saved and run again when you resume.
+
+## Quiet the logs
+jorb logs several lines per job at Info level. `slog.SetLogLoggerLevel(slog.LevelWarn)` hides them, unless you replaced slog's default logger.
 
 # StatusListener
 You can use a nil one but I hook this up to a hash of progress bars per state to show my status.

@@ -8,7 +8,7 @@ type StatusListener interface {
 	// status of job processing. The `status` parameter is a slice of StatusCount
 	// instances, where each instance represents the count of jobs in a particular state.
 	//
-	// The status counts will be in the same order as the states passed to the processor
+	// The status counts are sorted by state name.
 	StatusUpdate(status []StatusCount)
 }
 

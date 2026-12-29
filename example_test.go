@@ -4,49 +4,41 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"log"
-	"log/slog"
 	"sort"
 	"strings"
 
 	"github.com/gaffo/jorb"
 )
 
-// quietLogs silences jorb's per-job logging so only the example's own output
-// shows. Call the returned func to restore the previous loggers.
-func quietLogs() func() {
-	prevLog, prevSlog := log.Writer(), slog.Default()
-	log.SetOutput(io.Discard)
-	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
-	return func() {
-		slog.SetDefault(prevSlog)
-		log.SetOutput(prevLog)
-	}
-}
+// States used by the examples, besides jorb.TRIGGER_STATE_NEW.
+const (
+	stateFetch  = "fetch"
+	stateListed = "listed"
+	stateDone   = "done"
+	stateFailed = "failed"
+)
 
 type app struct{}
 type overall struct{ Greeting string }
 type job struct {
-	Name    string
-	Message string
+	Name     string
+	Message  string
+	Attempts int
 }
 
 // A two-step workflow: every job is greeted, then lands in a terminal state.
 // NilSerializer keeps the run in memory; use NewJsonSerializer to resume after a restart.
 func ExampleProcessor() {
-	defer quietLogs()()
-
 	states := []jorb.State[app, overall, job]{
 		{
 			TriggerState: jorb.TRIGGER_STATE_NEW,
 			Concurrency:  4,
 			Exec: func(ctx context.Context, _ app, oc overall, jc job) (job, string, []jorb.KickRequest[job], error) {
 				jc.Message = oc.Greeting + ", " + jc.Name
-				return jc, "done", nil, nil
+				return jc, stateDone, nil, nil
 			},
 		},
-		{TriggerState: "done", Terminal: true},
+		{TriggerState: stateDone, Terminal: true},
 	}
 
 	run := jorb.NewRun[overall, job]("greetings", overall{Greeting: "hello"})
@@ -78,34 +70,32 @@ func ExampleProcessor() {
 // of a listing. Children get IDs of the form "<parent id>-><n>", with n counted
 // from 0 on every return, so a job should return kicks from only one step.
 func ExampleKickRequest() {
-	defer quietLogs()()
-
 	states := []jorb.State[app, overall, job]{
 		{
-			TriggerState: "list",
+			TriggerState: jorb.TRIGGER_STATE_NEW,
 			Concurrency:  1,
 			Exec: func(ctx context.Context, _ app, _ overall, jc job) (job, string, []jorb.KickRequest[job], error) {
 				var kicks []jorb.KickRequest[job]
 				for _, page := range []string{"page-1", "page-2", "page-3"} {
-					kicks = append(kicks, jorb.KickRequest[job]{C: job{Name: page}, State: "fetch"})
+					kicks = append(kicks, jorb.KickRequest[job]{C: job{Name: page}, State: stateFetch})
 				}
-				return jc, "listed", kicks, nil
+				return jc, stateListed, kicks, nil
 			},
 		},
 		{
-			TriggerState: "fetch",
+			TriggerState: stateFetch,
 			Concurrency:  8,
 			Exec: func(ctx context.Context, _ app, _ overall, jc job) (job, string, []jorb.KickRequest[job], error) {
 				jc.Message = "fetched " + jc.Name
-				return jc, "done", nil, nil
+				return jc, stateDone, nil, nil
 			},
 		},
-		{TriggerState: "listed", Terminal: true},
-		{TriggerState: "done", Terminal: true},
+		{TriggerState: stateListed, Terminal: true},
+		{TriggerState: stateDone, Terminal: true},
 	}
 
 	run := jorb.NewRun[overall, job]("crawl", overall{})
-	run.AddJobWithState(job{Name: "index"}, "list")
+	run.AddJob(job{Name: "index"})
 
 	p, err := jorb.NewProcessor(app{}, states, &jorb.NilSerializer[overall, job]{}, &jorb.NilStatusListener{})
 	if err != nil {
@@ -117,7 +107,7 @@ func ExampleKickRequest() {
 
 	var out []string
 	for _, j := range run.Jobs {
-		if j.State == "done" {
+		if j.State == stateDone {
 			out = append(out, j.C.Message)
 		}
 	}
@@ -135,31 +125,41 @@ func ExampleKickRequest() {
 // service answers 429 and send the job back to the same state to retry. The
 // AIMD limiter lowers its rate on backoff and climbs back while calls succeed.
 func ExampleAIMDRateLimiter() {
-	defer quietLogs()()
-
-	errTooMany := errors.New("429 too many requests")
-	calls := map[string]int{}
+	const maxAttempts = 5
+	// callAPI stands in for an API that turns away each job's first call.
+	callAPI := func(attempt int) error {
+		if attempt == 1 {
+			return errors.New("429 too many requests")
+		}
+		return nil
+	}
 
 	states := []jorb.State[app, overall, job]{
 		{
-			TriggerState: "call",
+			TriggerState: jorb.TRIGGER_STATE_NEW,
 			Concurrency:  1,
 			RateLimit:    jorb.NewAIMDRateLimiter(50, 1, 100), // start, min, max requests per second
 			Exec: func(ctx context.Context, _ app, _ overall, jc job) (job, string, []jorb.KickRequest[job], error) {
-				calls[jc.Name]++
-				if calls[jc.Name] == 1 { // the first attempt for each job is throttled
-					return jc, "call", nil, &jorb.RateLimitError{Err: errTooMany}
+				jc.Attempts++
+				err := callAPI(jc.Attempts)
+				switch {
+				case err == nil:
+					jc.Message = fmt.Sprintf("ok after %d attempts", jc.Attempts)
+					return jc, stateDone, nil, nil
+				case jc.Attempts >= maxAttempts:
+					return jc, stateFailed, nil, &jorb.RateLimitError{Err: err}
+				default:
+					return jc, jorb.TRIGGER_STATE_NEW, nil, &jorb.RateLimitError{Err: err}
 				}
-				jc.Message = fmt.Sprintf("ok after %d attempts", calls[jc.Name])
-				return jc, "done", nil, nil
 			},
 		},
-		{TriggerState: "done", Terminal: true},
+		{TriggerState: stateDone, Terminal: true},
+		{TriggerState: stateFailed, Terminal: true},
 	}
 
 	run := jorb.NewRun[overall, job]("api", overall{})
-	run.AddJobWithState(job{Name: "a"}, "call")
-	run.AddJobWithState(job{Name: "b"}, "call")
+	run.AddJob(job{Name: "a"})
+	run.AddJob(job{Name: "b"})
 
 	p, err := jorb.NewProcessor(app{}, states, &jorb.NilSerializer[overall, job]{}, &jorb.NilStatusListener{})
 	if err != nil {
@@ -171,7 +171,7 @@ func ExampleAIMDRateLimiter() {
 
 	var out []string
 	for _, j := range run.Jobs {
-		out = append(out, fmt.Sprintf("%s %s: %s (errors: %v)", j.C.Name, j.State, j.C.Message, j.StateErrors["call"]))
+		out = append(out, fmt.Sprintf("%s %s: %s (errors: %v)", j.C.Name, j.State, j.C.Message, j.StateErrors[jorb.TRIGGER_STATE_NEW]))
 	}
 	sort.Strings(out)
 	fmt.Println(strings.Join(out, "\n"))

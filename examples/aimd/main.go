@@ -1,83 +1,99 @@
+// Command aimd shows adaptive rate limiting on its own: 100 jobs call an API
+// that turns away 1 call in 10, and the limiter slows down and recovers.
 package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"math/rand"
+	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/gaffo/jorb"
+)
+
+const (
+	stateFile   = "aimd.state.json"
+	maxAttempts = 5
+)
+
+// Every job starts in jorb.TRIGGER_STATE_NEW and ends in one of these.
+const (
+	stateDone   = "done"
+	stateFailed = "failed" // still rate limited after maxAttempts tries
 )
 
 type AppContext struct{}
 type OverallContext struct{}
 type JobContext struct {
-	Value int
+	Value    int
+	Attempts int
 }
 
 func main() {
-	// Create states with AIMD rate limiter
+	// jorb logs several lines per job at Info level. Only show warnings and errors.
+	slog.SetLogLoggerLevel(slog.LevelWarn)
+
+	// Ctrl-C cancels ctx, which makes Exec return.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	states := []jorb.State[AppContext, OverallContext, JobContext]{
 		{
-			TriggerState: "process",
+			TriggerState: jorb.TRIGGER_STATE_NEW,
 			Exec:         processJob,
 			Concurrency:  5,
-			// Start at 10 req/s, min 1 req/s, max 50 req/s
-			RateLimit: jorb.NewAIMDRateLimiter(10, 1, 50),
+			RateLimit:    jorb.NewAIMDRateLimiter(10, 1, 50), // start, min and max calls per second
 		},
-		{
-			TriggerState: "done",
-			Terminal:     true,
-		},
+		{TriggerState: stateDone, Terminal: true},
+		{TriggerState: stateFailed, Terminal: true},
 	}
 
-	const statePath = "aimd.state.json"
-	ws, _, err := jorb.NewJsonSerializer[OverallContext, JobContext](statePath)
+	// If there is no state file, this is a new run. If there is one, resume the run saved in it.
+	_, err := os.Stat(stateFile)
+	newRun := errors.Is(err, os.ErrNotExist)
+
+	// The serializer saves the run as it goes. The run it returns is the saved one, or an empty one.
+	serializer, run, err := jorb.NewJsonSerializer[OverallContext, JobContext](stateFile)
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer ws.Close()
-
-	// Resume between process runs: reload the persisted run from disk.
-	run, err := ws.Deserialize()
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	// Create processor
-	processor, err := jorb.NewProcessor(
-		AppContext{},
-		states,
-		ws,
-		&jorb.NilStatusListener{},
-	)
-	if err != nil {
-		panic(err)
-	}
-
-	if len(run.Jobs) == 0 {
+	if newRun {
 		run.Name = "example-run"
 		for i := 0; i < 100; i++ {
-			run.AddJobWithState(JobContext{Value: i}, "process")
+			run.AddJob(JobContext{Value: i})
 		}
 	}
 
-	// Execute
-	if err := processor.Exec(context.Background(), run); err != nil {
-		panic(err)
+	p, err := jorb.NewProcessor(AppContext{}, states, serializer, &jorb.NilStatusListener{})
+	if err != nil {
+		log.Fatal(err)
 	}
 
+	// Close the serializer once Exec has returned, never while it is running.
+	execErr := p.Exec(ctx, run)
+	if err := serializer.Close(); err != nil {
+		log.Fatal(err)
+	}
+	if execErr != nil {
+		log.Fatal("stopped early, run again to resume: ", execErr)
+	}
 	fmt.Println("All jobs completed!")
 }
 
+// processJob stands in for an API call that is rate limited 1 time in 10.
 func processJob(ctx context.Context, ac AppContext, oc OverallContext, jc JobContext) (JobContext, string, []jorb.KickRequest[JobContext], error) {
-	// Simulate occasional rate limit errors (10% chance)
-	if rand.Float64() < 0.1 {
-		return jc, "process", nil, &jorb.RateLimitError{
-			Err: fmt.Errorf("rate limit exceeded for job %d", jc.Value),
-		}
+	jc.Attempts++
+	if rand.Float64() >= 0.1 {
+		return jc, stateDone, nil, nil
 	}
-
-	// Process successfully
-	return jc, "done", nil, nil
+	err := &jorb.RateLimitError{Err: fmt.Errorf("429 for job %d", jc.Value)}
+	if jc.Attempts >= maxAttempts {
+		return jc, stateFailed, nil, err
+	}
+	return jc, jorb.TRIGGER_STATE_NEW, nil, err
 }
