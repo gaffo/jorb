@@ -186,7 +186,7 @@ func TestProcessorAllTerminal(t *testing.T) {
 		})
 	}
 	for i := 0; i < 5; i++ {
-		r.AddJobWithState(MyJobContext{
+		r.addJobWithState(MyJobContext{
 			Count: 0,
 		}, STATE_DONE_TWO)
 	}
@@ -1185,7 +1185,7 @@ func TestProcessor_AIMDWithMultipleJobs(t *testing.T) {
 	r := NewRun[OC, JC]("test-run", OC{})
 	// Add jobs: some will fail once, others succeed immediately
 	for i := 0; i < 10; i++ {
-		r.AddJobWithState(JC{id: fmt.Sprintf("job-%d", i), shouldFail: i%3 == 0}, "process")
+		r.addJobWithState(JC{id: fmt.Sprintf("job-%d", i), shouldFail: i%3 == 0}, "process")
 	}
 
 	err = p.Exec(context.Background(), r)

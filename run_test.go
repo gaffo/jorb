@@ -7,10 +7,10 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func Test_AddJobWithState(t *testing.T) {
+func Test_addJobWithState(t *testing.T) {
 	t.Parallel()
 	r := NewRun[MyOverallContext, MyJobContext]("job", MyOverallContext{})
-	r.AddJobWithState(MyJobContext{Count: 0}, "other_state")
+	r.addJobWithState(MyJobContext{Count: 0}, "other_state")
 	assert.Equal(t, 1, len(r.Jobs))
 	
 	// Get the job ID (now a UUID)

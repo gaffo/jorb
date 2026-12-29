@@ -334,7 +334,7 @@ it's fine if you take the job that kicked everythign else and send it to a terma
 
 ## Name your states, and keep them small
 * Always make `jorb.TRIGGER_STATE_NEW` (`"new"`) your first state, and add jobs with `run.AddJob`, which starts them there.
-* Prefer `AddJob` over `AddJobWithState`, which puts a job straight into a later state. That is mostly useful in tests, to try one step without running the ones before it.
+* To start a job in another state, [kick it](#kick-from-one-state-only) from a job that is already running.
 * Make the other state names constants. A job sent to a state that doesn't exist crashes the program.
 * Do one small step per state, like the git steps [above](#states). The state then tells you exactly where a job failed, and you can run that step again without repeating the ones before it.
 

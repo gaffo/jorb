@@ -20,7 +20,7 @@ func TestRun_AddJobPanicsDuringExecButKicksWork(t *testing.T) {
 			Concurrency:  1,
 			Exec: func(ctx context.Context, ac MyAppContext, oc MyOverallContext, jc MyJobContext) (MyJobContext, string, []KickRequest[MyJobContext], error) {
 				assert.PanicsWithValue(t, addJobDuringRunMessage, func() { r.AddJob(jc) })
-				assert.PanicsWithValue(t, addJobDuringRunMessage, func() { r.AddJobWithState(jc, "child") })
+				assert.PanicsWithValue(t, addJobDuringRunMessage, func() { r.addJobWithState(jc, "child") })
 				return jc, STATE_DONE, []KickRequest[MyJobContext]{{C: jc, State: "child"}, {C: jc, State: "child"}}, nil
 			},
 		},

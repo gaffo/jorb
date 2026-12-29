@@ -20,7 +20,7 @@ type Run[OC any, JC any] struct {
 	running bool               // True while a Processor is executing this run; guarded by m
 }
 
-const addJobDuringRunMessage = "jorb: AddJob/AddJobWithState called while the run is executing; return a KickRequest from Exec instead"
+const addJobDuringRunMessage = "jorb: AddJob called while the run is executing; return a KickRequest from Exec instead"
 
 func (r *Run[OC, JC]) setRunning(running bool) {
 	r.m.Lock()
@@ -73,9 +73,9 @@ func (r *Run[OC, JC]) UpdateJob(j Job[JC]) {
 	r.Jobs[j.Id] = j.UpdateLastEvent()
 }
 
-// AddJobWithState adds a job in the given state. Call it before [Processor.Exec]; it panics while the
-// run is executing. To add jobs from inside a state's Exec, return a [KickRequest].
-func (r *Run[OC, JC]) AddJobWithState(jc JC, state string) {
+// addJobWithState adds a job in the given state. It lets tests try a single step without running the ones
+// before it.
+func (r *Run[OC, JC]) addJobWithState(jc JC, state string) {
 	r.m.Lock()
 	defer r.m.Unlock()
 
@@ -103,9 +103,13 @@ func (r *Run[OC, JC]) AddJobWithState(jc JC, state string) {
 	r.Jobs[id] = j.UpdateLastEvent()
 }
 
-// AddJob adds a job in [TRIGGER_STATE_NEW]. Like [Run.AddJobWithState], it panics while the run is executing.
+// AddJob adds a job to the run, with a new ID and jc as its job context. The job starts in
+// [TRIGGER_STATE_NEW].
+//
+// Add all jobs before calling [Processor.Exec]. AddJob panics while the run is executing. To start a job from
+// inside a state's Exec, or in another state, return a [KickRequest].
 func (r *Run[OC, JC]) AddJob(jc JC) {
-	r.AddJobWithState(jc, TRIGGER_STATE_NEW)
+	r.addJobWithState(jc, TRIGGER_STATE_NEW)
 }
 
 func (r *Run[OC, JC]) Equal(r2 *Run[OC, JC]) bool {
