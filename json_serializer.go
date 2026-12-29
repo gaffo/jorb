@@ -344,11 +344,13 @@ func (w *JsonSerializer[OC, JC]) JobUpdate(jobs ...Job[JC]) error {
 	return nil
 }
 
-// stop records why saving stopped, so that every later write returns the same error, and returns it.
-// The caller must hold appendMu.
+// stop records why saving stopped and returns it. If saving had already stopped, it keeps and returns the first
+// error, so every later write reports what went wrong first. The caller must hold appendMu.
 func (w *JsonSerializer[OC, JC]) stop(err error) error {
-	w.stopErr = err
-	return err
+	if w.stopErr == nil {
+		w.stopErr = err
+	}
+	return w.stopErr
 }
 
 // checkpoint does one full write from start to finish. The caller must hold ckMu.
