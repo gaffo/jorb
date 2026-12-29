@@ -308,6 +308,7 @@ func TestJsonSerializer_JobUpdateStaysFastAtScale(t *testing.T) {
 			var fullWrites atomic.Int64
 			run.Overall = countingOC{&fullWrites}
 			seedScaleJobs(run, jobs)
+			require.NoError(t, run.startRunning()) // as Exec does
 
 			took := make([]time.Duration, updates)
 			var sum time.Duration

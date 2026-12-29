@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -47,6 +48,25 @@ type jsonlRecord[JC any] struct {
 	V   int     `json:"v"`
 	Op  string  `json:"op"`
 	Job Job[JC] `json:"job"`
+}
+
+// savedRun is what the state file holds: a [Run] with its jobs already encoded. It must have the same fields.
+type savedRun[OC any] struct {
+	Name    string
+	Jobs    map[string]json.RawMessage
+	Overall OC
+}
+
+// encodeJob returns the JSON of job. The log and the state file both use it.
+func encodeJob[JC any](job Job[JC]) (json.RawMessage, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(job); err != nil {
+		return nil, fmt.Errorf("encode job %s: %w", job.Id, err)
+	}
+	// The encoder ends with a newline. Clone drops the buffer's spare room, because these are kept.
+	return bytes.Clone(bytes.TrimSuffix(buf.Bytes(), []byte("\n"))), nil
 }
 
 // errSerializerClosed is what every write returns after Close.
@@ -127,7 +147,11 @@ func NewJsonSerializer[OC, JC any](checkpointPath string) (*JsonSerializer[OC, J
 	// Clear out the logs, so this process starts with none. Their updates are in memory now, so save those to
 	// the state file first. With no state file the logs belong to a run that can't be resumed.
 	if found && len(logs) > 0 {
-		if err := w.writeCheckpointAtomic(w.snapshotRun()); err != nil {
+		snap, err := w.snapshotRun()
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := w.writeCheckpointAtomic(snap); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -171,12 +195,14 @@ func (w *JsonSerializer[OC, JC]) readStateFileAndLogs(logs []string) (run *Run[O
 	if os.IsNotExist(err) {
 		// Logs alone don't make a run: they only have the jobs that were updated, not the ones still waiting.
 		var oc OC
-		return NewRun[OC, JC]("default", oc), false, nil
+		run = NewRun[OC, JC]("default", oc)
+		run.encoded = map[string]json.RawMessage{}
+		return run, false, nil
 	}
 	if err != nil {
 		return nil, false, err
 	}
-	run = &Run[OC, JC]{}
+	run = &Run[OC, JC]{encoded: map[string]json.RawMessage{}}
 	if err := json.Unmarshal(data, run); err != nil {
 		return nil, false, fmt.Errorf("read %s: %w", w.checkpointPath, err)
 	}
@@ -273,16 +299,26 @@ func (w *JsonSerializer[OC, JC]) JobUpdate(jobs ...Job[JC]) error {
 		return w.stop(fmt.Errorf("open log: %w", err))
 	}
 	var lines bytes.Buffer
-	enc := json.NewEncoder(&lines)
-	enc.SetEscapeHTML(false)
-	for _, job := range jobs {
-		if err := enc.Encode(jsonlRecord[JC]{V: jsonlRecordVersion, Op: "job", Job: job}); err != nil {
-			return w.stop(fmt.Errorf("write job %s to log: %w", job.Id, err))
+	encoded := make([]json.RawMessage, len(jobs))
+	for i, job := range jobs {
+		data, err := encodeJob(job)
+		if err != nil {
+			return w.stop(err)
 		}
+		fmt.Fprintf(&lines, `{"v":%d,"op":"job","job":%s}`+"\n", jsonlRecordVersion, data) // a jsonlRecord
+		encoded[i] = data
 	}
 	if err := appendOrUndo(w.appendFile, lines.Bytes()); err != nil {
 		return w.stop(fmt.Errorf("write to log: %w", err))
 	}
+
+	// Keep the JSON for the next full write. All jobs go in under one lock, so a full write never has a finished
+	// job without the jobs it kicked.
+	w.run.m.Lock()
+	for i, job := range jobs {
+		w.run.encoded[job.Id] = encoded[i]
+	}
+	w.run.m.Unlock()
 
 	// ckMu is taken while a full write is running. Leave that write to finish: the jobs are in the log, and the
 	// first update after it finishes starts the next one.
@@ -290,14 +326,14 @@ func (w *JsonSerializer[OC, JC]) JobUpdate(jobs ...Job[JC]) error {
 		return nil
 	}
 
-	// Copy the run and start a new log while we still hold appendMu, so no update can fall between the two.
+	// Take a snapshot and start a new log while we still hold appendMu, so no update can fall between the two.
 	snap, err := w.startCheckpoint()
 	if err != nil {
 		w.ckMu.Unlock()
 		return err
 	}
 
-	// Writing the copy to disk is the slow part, so it happens in the background. ckMu stays locked until it is
+	// Writing the snapshot to disk is the slow part, so it happens in the background. ckMu stays locked until it is
 	// done.
 	go func() {
 		defer w.ckMu.Unlock()
@@ -338,12 +374,16 @@ func (w *JsonSerializer[OC, JC]) checkpoint() error {
 	return w.finishCheckpoint(snap)
 }
 
-// startCheckpoint is the quick first half of a full write: it copies the run in memory and starts a new log.
-// Every update in the old log is also in the copy, so the old log can go once the copy is on disk.
-// The caller must hold ckMu and appendMu, and pass the copy to finishCheckpoint.
-func (w *JsonSerializer[OC, JC]) startCheckpoint() (*Run[OC, JC], error) {
+// startCheckpoint is the quick first half of a full write: it takes a snapshot of the run and starts a new log.
+// Every update in the old log is also in the snapshot, so the old log can go once the snapshot is on disk.
+// The caller must hold ckMu and appendMu, and pass the snapshot to finishCheckpoint.
+func (w *JsonSerializer[OC, JC]) startCheckpoint() (*savedRun[OC], error) {
 	if w.stopErr != nil {
 		return nil, w.stopErr
+	}
+	snap, err := w.snapshotRun()
+	if err != nil {
+		return nil, w.stop(err)
 	}
 	// The current log becomes the old log. That name is free: the last full write deleted its old log, or it
 	// failed and we never get here. There is no current log if no job has been updated yet.
@@ -359,13 +399,13 @@ func (w *JsonSerializer[OC, JC]) startCheckpoint() (*Run[OC, JC], error) {
 	if err := w.openAppendIfNotOpen(); err != nil {
 		return nil, w.stop(fmt.Errorf("start new log: %w", err))
 	}
-	return w.snapshotRun(), nil
+	return snap, nil
 }
 
-// finishCheckpoint is the slow second half of a full write: it writes the copy to the state file, then deletes
+// finishCheckpoint is the slow second half of a full write: it writes the snapshot to the state file, then deletes
 // the old log. If the write fails, both logs stay on disk for the next start to apply.
 // The caller must hold ckMu but not appendMu, so that updates can be logged in the meantime.
-func (w *JsonSerializer[OC, JC]) finishCheckpoint(snap *Run[OC, JC]) error {
+func (w *JsonSerializer[OC, JC]) finishCheckpoint(snap *savedRun[OC]) error {
 	err := w.writeCheckpointAtomic(snap)
 	if err == nil {
 		err = os.Remove(w.oldAppendPath)
@@ -381,24 +421,23 @@ func (w *JsonSerializer[OC, JC]) finishCheckpoint(snap *Run[OC, JC]) error {
 	return nil
 }
 
-// snapshotRun copies the run's job list, so it can be written to disk while jobs keep changing.
-func (w *JsonSerializer[OC, JC]) snapshotRun() *Run[OC, JC] {
+// snapshotRun returns what to write to the state file. It holds the JSON of the jobs, not the jobs, so it can be
+// written while they run. If no processor is running, it encodes the jobs again first, to save everything as it
+// is now.
+func (w *JsonSerializer[OC, JC]) snapshotRun() (*savedRun[OC], error) {
 	w.run.m.Lock()
 	defer w.run.m.Unlock()
-	jobs := make(map[string]Job[JC], len(w.run.Jobs))
-	for k, v := range w.run.Jobs {
-		jobs[k] = v
+	if !w.run.running {
+		if err := w.run.encodeJobs(); err != nil {
+			return nil, err
+		}
 	}
-	return &Run[OC, JC]{
-		Name:    w.run.Name,
-		Jobs:    jobs,
-		Overall: w.run.Overall,
-	}
+	return &savedRun[OC]{Name: w.run.Name, Jobs: maps.Clone(w.run.encoded), Overall: w.run.Overall}, nil
 }
 
-// writeCheckpointAtomic writes run to the state file. It writes a .tmp file and renames it over the state file
+// writeCheckpointAtomic writes snap to the state file. It writes a .tmp file and renames it over the state file
 // at the end, so a crash at any point leaves either the previous state file or the new one, never half of one.
-func (w *JsonSerializer[OC, JC]) writeCheckpointAtomic(run *Run[OC, JC]) error {
+func (w *JsonSerializer[OC, JC]) writeCheckpointAtomic(snap *savedRun[OC]) error {
 	tmpPath := w.checkpointPath + ".tmp"
 	dir := filepath.Dir(w.checkpointPath)
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -410,7 +449,7 @@ func (w *JsonSerializer[OC, JC]) writeCheckpointAtomic(run *Run[OC, JC]) error {
 	}
 	enc := json.NewEncoder(f)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(run); err != nil {
+	if err := enc.Encode(snap); err != nil {
 		f.Close()
 		_ = os.Remove(tmpPath)
 		return err

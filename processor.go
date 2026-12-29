@@ -294,7 +294,9 @@ func (p *Processor[AC, OC, JC]) init() {
 func (p *Processor[AC, OC, JC]) Exec(ctx context.Context, r *Run[OC, JC]) error {
 	p.init()
 
-	r.setRunning(true)
+	if err := r.startRunning(); err != nil {
+		return err
+	}
 	defer r.setRunning(false)
 
 	if p.stateStorage.allJobsAreTerminal(r) {
@@ -332,16 +334,8 @@ func (p *Processor[AC, OC, JC]) process(ctx context.Context, r *Run[OC, JC], wg 
 		wg.Done()
 	}()
 
-	// Enqueue the jobs to start. The run keeps a copy of each, see storeCopies.
-	jobs := make([]Job[JC], 0, len(r.Jobs))
-	r.m.Lock()
-	for id, job := range r.Jobs {
-		jobs = append(jobs, job)
-		job.C = cloneContext(job.C)
-		r.Jobs[id] = job
-	}
-	r.m.Unlock()
-	for _, job := range jobs {
+	// Enqueue the jobs to start
+	for _, job := range r.Jobs {
 		p.stateStorage.processJob(job)
 	}
 
@@ -379,17 +373,15 @@ func (p *Processor[AC, OC, JC]) process(ctx context.Context, r *Run[OC, JC], wg 
 	}
 }
 
-// handleReturn processes one finished Exec call. It starts the next job waiting on the state that just
-// freed up, stores the job's new state along with any jobs it kicked, saves them, and queues them all for
-// their next states. It reports whether the status counts changed.
+// handleReturn processes one finished Exec call. It stores the job's new state along with any jobs it kicked,
+// saves them, starts the next job waiting on the state that just freed up, and queues the saved jobs for their
+// next states. It reports whether the status counts changed.
 //
 // A job and its kicks must be stored and saved together. A job that is saved as done never runs again, so
 // if it were saved without its kicks, nothing would ever create them.
 //
 // The process exits if saving fails, because carrying on would do work that a restart could not recover.
 func (p *Processor[AC, OC, JC]) handleReturn(r *Run[OC, JC], completedJob Return[JC]) bool {
-	p.stateStorage.runNextWaitingJob(completedJob.PriorState)
-
 	// Kicked jobs are named after their parent and position, so a parent that runs again after a crash adds no
 	// duplicate entries to the run, but kicks that were already saved can run as well as the new ones.
 	kicked := make([]Job[JC], 0, len(completedJob.KickRequests)+1)
@@ -405,28 +397,19 @@ func (p *Processor[AC, OC, JC]) handleReturn(r *Run[OC, JC], completedJob Return
 	// new state, and on restart the parent runs again and kicks them all.
 	updated := append(kicked, completedJob.Job)
 
-	storeCopies(r, updated)
-	// Save before dispatching, so no step starts from an update that a crash could undo.
+	r.updateJobs(updated)
+	// Save before starting any other job. JobUpdate reads these jobs, and a job that is started here may share data
+	// with them. Also, no step may start from an update that a crash could undo.
 	if err := p.serializer.JobUpdate(updated...); err != nil {
 		log.Fatalf("Error serializing, aborting now to not lose work: %v", err)
 	}
+	p.stateStorage.runNextWaitingJob(completedJob.PriorState)
 	p.stateStorage.processJob(completedJob.Job)
 	for _, job := range kicked {
 		p.stateStorage.processJob(job)
 	}
 
 	return completedJob.PriorState != completedJob.Job.State || len(completedJob.KickRequests) > 0
-}
-
-// storeCopies puts copies of jobs in the run, all at once. Exec keeps working on the originals, so a full
-// write can read the run while Exec is changing a job.
-func storeCopies[OC, JC any](r *Run[OC, JC], jobs []Job[JC]) {
-	copies := make([]Job[JC], len(jobs))
-	for i, job := range jobs {
-		job.C = cloneContext(job.C)
-		copies[i] = job
-	}
-	r.updateJobs(copies)
 }
 
 func (p *Processor[AC, OC, JC]) updateStatus() {

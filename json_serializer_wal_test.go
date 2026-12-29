@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,22 +17,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// gatedJC blocks while being marshaled whenever a gate is set, which freezes a full write midway.
-type gatedJC struct {
-	N    int
-	gate *atomic.Pointer[gate]
-}
+// gatedOC blocks while being marshaled whenever a gate is set. Only a full write marshals the overall context,
+// so this freezes one midway.
+type gatedOC struct{ gate *atomic.Pointer[gate] }
 
 type gate struct{ entered, release chan struct{} }
 
-func (g gatedJC) MarshalJSON() ([]byte, error) {
+func (g gatedOC) MarshalJSON() ([]byte, error) {
 	if g.gate != nil {
 		if cur := g.gate.Swap(nil); cur != nil {
 			close(cur.entered)
 			<-cur.release
 		}
 	}
-	return []byte(fmt.Sprintf(`{"N":%d}`, g.N)), nil
+	return []byte("{}"), nil
 }
 
 func dirNames(t *testing.T, dir string) []string {
@@ -127,21 +126,22 @@ func TestJsonSerializer_KilledDuringFirstFullWriteStartsEmpty(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	cp := filepath.Join(dir, "state.json")
-	ws, run, err := NewJsonSerializer[MyOverallContext, gatedJC](cp)
+	ws, run, err := NewJsonSerializer[gatedOC, MyJobContext](cp)
 	require.NoError(t, err)
 
 	g := &gate{entered: make(chan struct{}), release: make(chan struct{})}
 	var gates atomic.Pointer[gate]
 	gates.Store(g)
-	run.UpdateJob(Job[gatedJC]{Id: "idle", State: "s", C: gatedJC{gate: &gates}})
-	j := Job[gatedJC]{Id: "busy", State: "s", C: gatedJC{N: 1}}
+	run.Overall = gatedOC{&gates}
+	run.UpdateJob(walJob("idle", 0))
+	j := walJob("busy", 1)
 	run.UpdateJob(j)
 	require.NoError(t, ws.JobUpdate(j))
 	<-g.entered
 	require.NoFileExists(t, cp)
 
 	crashed := copyDir(t, dir)
-	ws2, run2, err := NewJsonSerializer[MyOverallContext, gatedJC](filepath.Join(crashed, "state.json"))
+	ws2, run2, err := NewJsonSerializer[gatedOC, MyJobContext](filepath.Join(crashed, "state.json"))
 	require.NoError(t, err)
 	require.Empty(t, run2.Jobs, "the log only has some of the jobs, so it must not be taken for the run")
 	require.Empty(t, logFiles(t, crashed), "logs of a run that can't be resumed must be deleted")
@@ -155,14 +155,14 @@ func TestJsonSerializer_UpdatesContinueDuringFullWriteAndSurviveCrash(t *testing
 	t.Parallel()
 	dir := t.TempDir()
 	cp := filepath.Join(dir, "state.json")
-	ws, run, err := NewJsonSerializer[MyOverallContext, gatedJC](cp)
+	ws, run, err := NewJsonSerializer[gatedOC, MyJobContext](cp)
 	require.NoError(t, err)
 
-	// The gate is on a job that is never updated, so only a full write marshals it.
 	var gates atomic.Pointer[gate]
-	run.UpdateJob(Job[gatedJC]{Id: "idle", State: "s", C: gatedJC{gate: &gates}})
+	run.Overall = gatedOC{&gates}
+	run.UpdateJob(walJob("idle", 0))
 	update := func(n int) {
-		j := Job[gatedJC]{Id: "busy", State: "s", C: gatedJC{N: n}}
+		j := walJob("busy", n)
 		run.UpdateJob(j)
 		assert.NoError(t, ws.JobUpdate(j))
 	}
@@ -172,7 +172,7 @@ func TestJsonSerializer_UpdatesContinueDuringFullWriteAndSurviveCrash(t *testing
 	g := &gate{entered: make(chan struct{}), release: make(chan struct{})}
 	gates.Store(g)
 	update(2)
-	<-g.entered // the running full write has a copy with N=2
+	<-g.entered // the running full write has a snapshot with Count 2
 
 	done := make(chan struct{})
 	go func() {
@@ -189,9 +189,9 @@ func TestJsonSerializer_UpdatesContinueDuringFullWriteAndSurviveCrash(t *testing
 	require.Len(t, oldLogs(t, dir), 1, "only one full write may run at a time")
 
 	crashed := copyDir(t, dir)
-	ws2, run2, err := NewJsonSerializer[MyOverallContext, gatedJC](filepath.Join(crashed, "state.json"))
+	ws2, run2, err := NewJsonSerializer[gatedOC, MyJobContext](filepath.Join(crashed, "state.json"))
 	require.NoError(t, err)
-	require.Equal(t, 50, run2.Jobs["busy"].C.N, "every logged update must survive a crash during a full write")
+	require.Equal(t, 50, run2.Jobs["busy"].C.Count, "every logged update must survive a crash during a full write")
 	require.Contains(t, run2.Jobs, "idle")
 	require.NoError(t, ws2.Close())
 
@@ -202,9 +202,9 @@ func TestJsonSerializer_UpdatesContinueDuringFullWriteAndSurviveCrash(t *testing
 	waitForFullWrite(ws)
 	data, err := os.ReadFile(cp)
 	require.NoError(t, err)
-	var r Run[MyOverallContext, gatedJC]
+	var r Run[gatedOC, MyJobContext]
 	require.NoError(t, json.Unmarshal(data, &r))
-	require.Equal(t, 51, r.Jobs["busy"].C.N)
+	require.Equal(t, 51, r.Jobs["busy"].C.Count)
 	require.Empty(t, oldLogs(t, dir))
 	require.NoError(t, ws.Close())
 }
@@ -319,12 +319,13 @@ func TestJsonSerializer_SecondCloseWaitsForTheFirst(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(fmt.Sprint("fail=", fail), func(t *testing.T) {
 			cp := filepath.Join(t.TempDir(), "state.json")
-			ws, run, err := NewJsonSerializer[MyOverallContext, gatedJC](cp)
+			ws, run, err := NewJsonSerializer[gatedOC, MyJobContext](cp)
 			require.NoError(t, err)
 			g := &gate{entered: make(chan struct{}), release: make(chan struct{})}
 			var gates atomic.Pointer[gate]
 			gates.Store(g)
-			run.UpdateJob(Job[gatedJC]{Id: "a", State: "s", C: gatedJC{gate: &gates}})
+			run.Overall = gatedOC{&gates}
+			run.UpdateJob(walJob("a", 1))
 			if fail {
 				require.NoError(t, os.Mkdir(cp, 0700)) // makes the rename fail
 			}
@@ -516,146 +517,20 @@ func TestProcessor_LogsUpdateBeforeNextStepStarts(t *testing.T) {
 	require.Zero(t, early.Load(), "steps started before the update that led to them was saved")
 }
 
-type indexedItem struct{ Count int }
-
-// indexedJC has an unexported map that points into Items, which is written to JSON.
-type indexedJC struct {
-	Items []*indexedItem
-	Step  int
-	index map[string]*indexedItem
-}
-
-func newIndexedJC() indexedJC {
-	item := &indexedItem{}
-	return indexedJC{Items: []*indexedItem{item}, index: map[string]*indexedItem{"a": item}}
-}
-
-// A change Exec makes through an unexported pointer must be saved, for added jobs and for kicked ones.
-func TestProcessor_SavesChangesMadeThroughUnexportedPointers(t *testing.T) {
-	t.Parallel()
-	const steps = 5
-	cp := filepath.Join(t.TempDir(), "state.json")
-	ws, run, err := NewJsonSerializer[MyOverallContext, indexedJC](cp)
-	require.NoError(t, err)
-	run.AddJobWithState(newIndexedJC(), "kick")
-	step := func(jc indexedJC) (indexedJC, string) {
-		jc.index["a"].Count++
-		if jc.Step++; jc.Step == steps {
-			return jc, "done"
-		}
-		return jc, "work"
-	}
-	states := []State[MyAppContext, MyOverallContext, indexedJC]{
-		{TriggerState: "kick", Concurrency: 1, Exec: func(_ context.Context, _ MyAppContext, _ MyOverallContext, jc indexedJC) (indexedJC, string, []KickRequest[indexedJC], error) {
-			jc, next := step(jc)
-			return jc, next, []KickRequest[indexedJC]{{C: newIndexedJC(), State: "work"}}, nil
-		}},
-		{TriggerState: "work", Concurrency: 2, Exec: func(_ context.Context, _ MyAppContext, _ MyOverallContext, jc indexedJC) (indexedJC, string, []KickRequest[indexedJC], error) {
-			jc, next := step(jc)
-			return jc, next, nil, nil
-		}},
-		{TriggerState: "done", Terminal: true},
-	}
-	p, err := NewProcessor(MyAppContext{}, states, ws, &NilStatusListener{})
-	require.NoError(t, err)
-	require.NoError(t, p.Exec(context.Background(), run))
-	require.NoError(t, ws.Close())
-
-	_, saved, err := NewJsonSerializer[MyOverallContext, indexedJC](cp)
-	require.NoError(t, err)
-	require.Len(t, saved.Jobs, 2)
-	for id, j := range saved.Jobs {
-		require.Equal(t, steps, j.C.Items[0].Count, id)
-	}
-}
-
-// lockedMap guards its map with its own lock, also while it is written to JSON.
-type lockedMap struct {
-	mu sync.Mutex
-	m  map[string]int
-}
-
-func (l *lockedMap) MarshalJSON() ([]byte, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return json.Marshal(l.m)
-}
-
-type cloneInner struct{ Tags map[string]int }
-
-type cloneBase struct {
-	Shared map[string]int
-	hidden map[string]int
-}
-
-type cloneJC struct {
-	cloneBase // its exported fields are written to JSON even though its name is not exported
-	M         map[string]int
-	Nested    map[string][]*cloneInner
-	Any       any
-	When      *time.Time
-	Locked    *lockedMap
-	Client    *cloneInner `json:"-"`
-	Self      *cloneJC    `json:",omitempty"`
-	cache     map[string]int
-}
-
-func TestCloneContext(t *testing.T) {
-	t.Parallel()
-	now := time.Now()
-	orig := cloneJC{
-		M:      map[string]int{"a": 1},
-		Nested: map[string][]*cloneInner{"x": {{Tags: map[string]int{"t": 1}}}},
-		Any:    map[string]any{"list": []any{"v"}},
-		When:   &now,
-		Locked: &lockedMap{m: map[string]int{"l": 1}},
-		Client: &cloneInner{},
-		cache:  map[string]int{"c": 1},
-
-		cloneBase: cloneBase{Shared: map[string]int{"s": 1}, hidden: map[string]int{"h": 1}},
-	}
-	got := cloneContext(orig)
-	require.Equal(t, orig, got)
-	require.Same(t, orig.Client, got.Client, "fields that are not persisted stay shared")
-	require.Same(t, orig.Locked, got.Locked, "a copy would have its own lock for the same map")
-	require.NotSame(t, orig.When, got.When)
-	got.cache["c"] = 2
-	require.Equal(t, 2, orig.cache["c"], "unexported fields keep their original value")
-
-	got.Shared["s"] = 2
-	require.Equal(t, 1, orig.Shared["s"], "fields of an embedded struct must be copied")
-	got.hidden["h"] = 2
-	require.Equal(t, 2, orig.hidden["h"])
-
-	got.M["a"] = 2
-	got.Nested["x"][0].Tags["t"] = 2
-	got.Any.(map[string]any)["list"].([]any)[0] = "changed"
-	require.Equal(t, 1, orig.M["a"])
-	require.Equal(t, 1, orig.Nested["x"][0].Tags["t"])
-	require.Equal(t, "v", orig.Any.(map[string]any)["list"].([]any)[0])
-
-	require.Nil(t, cloneContext[map[string]int](nil))
-	require.Nil(t, cloneContext[any](nil))
-	cyclic := &cloneJC{}
-	cyclic.Self = cyclic
-	c := cloneContext(cyclic)
-	require.NotSame(t, cyclic, c)
-	require.Same(t, c, c.Self)
-}
+type mapJC struct{ M map[string]int }
 
 // Run with -race: Exec changes a map in its job context while full writes read the run.
 func TestProcessor_ExecMayChangeMapsInPlace(t *testing.T) {
 	t.Parallel()
-	ws, run, err := NewJsonSerializer[MyOverallContext, cloneJC](filepath.Join(t.TempDir(), "state.json"))
+	ws, run, err := NewJsonSerializer[MyOverallContext, mapJC](filepath.Join(t.TempDir(), "state.json"))
 	require.NoError(t, err)
 	for i := 0; i < 200; i++ {
-		run.AddJobWithState(cloneJC{M: map[string]int{}, cloneBase: cloneBase{Shared: map[string]int{}}}, "work")
+		run.AddJobWithState(mapJC{M: map[string]int{}}, "work")
 	}
-	states := []State[MyAppContext, MyOverallContext, cloneJC]{
-		{TriggerState: "work", Concurrency: 16, Exec: func(_ context.Context, _ MyAppContext, _ MyOverallContext, jc cloneJC) (cloneJC, string, []KickRequest[cloneJC], error) {
+	states := []State[MyAppContext, MyOverallContext, mapJC]{
+		{TriggerState: "work", Concurrency: 16, Exec: func(_ context.Context, _ MyAppContext, _ MyOverallContext, jc mapJC) (mapJC, string, []KickRequest[mapJC], error) {
 			for i := 0; i < 50; i++ {
 				jc.M[fmt.Sprint(i)]++
-				jc.Shared[fmt.Sprint(i)]++
 			}
 			if jc.M["0"] == 5 {
 				return jc, "done", nil, nil
@@ -684,6 +559,7 @@ type dirtyJC struct {
 	Nested map[string][]string
 	Slice  []string
 	Ptr    *string
+	Big    *big.Int // keeps its data in unexported fields
 }
 
 // A full write that happens while Exec is halfway through changing a job must save the job as it was before
@@ -694,7 +570,7 @@ func TestProcessor_FullWriteHasNoDirtyReads(t *testing.T) {
 	ws, run, err := NewJsonSerializer[MyOverallContext, dirtyJC](cp)
 	require.NoError(t, err)
 	value := func(s string) dirtyJC {
-		return dirtyJC{Own: ownJSON{map[string]string{"k": s}}, Map: map[string]string{"k": s}, Nested: map[string][]string{"k": {s}}, Slice: []string{s}, Ptr: &s}
+		return dirtyJC{Own: ownJSON{map[string]string{"k": s}}, Map: map[string]string{"k": s}, Nested: map[string][]string{"k": {s}}, Slice: []string{s}, Ptr: &s, Big: big.NewInt(int64(len(s)))}
 	}
 	run.AddJobWithState(value("clean"), "work")
 
@@ -702,6 +578,7 @@ func TestProcessor_FullWriteHasNoDirtyReads(t *testing.T) {
 	states := []State[MyAppContext, MyOverallContext, dirtyJC]{
 		{TriggerState: "work", Concurrency: 1, Exec: func(_ context.Context, _ MyAppContext, _ MyOverallContext, jc dirtyJC) (dirtyJC, string, []KickRequest[dirtyJC], error) {
 			jc.Own.M["k"], jc.Map["k"], jc.Nested["k"][0], jc.Slice[0], *jc.Ptr = "dirty", "dirty", "dirty", "dirty", "dirty"
+			jc.Big.Sub(jc.Big, big.NewInt(8))
 			close(halfway)
 			<-release
 			return value("finished"), "done", nil, nil
@@ -738,4 +615,158 @@ func TestProcessor_FullWriteHasNoDirtyReads(t *testing.T) {
 	after := saved()
 	assert.Equal(t, "done", after.State)
 	assert.Equal(t, value("finished"), after.C)
+}
+
+// lockedMap guards its map with its own lock, also while it is written to JSON.
+type lockedMap struct {
+	mu sync.Mutex
+	m  map[string]int
+}
+
+func (l *lockedMap) MarshalJSON() ([]byte, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return json.Marshal(l.m)
+}
+
+func (l *lockedMap) UnmarshalJSON(data []byte) error { return json.Unmarshal(data, &l.m) }
+
+type countsJC struct {
+	Step   int
+	Counts *struct{ Map lockedMap } // the lock is inside a plain struct behind a pointer
+}
+
+// runCounts runs jobs that each add 1 to every count in each of their steps.
+func runCounts[OC any](t *testing.T, s Serializer[OC, countsJC], run *Run[OC, countsJC], steps int) {
+	t.Helper()
+	p, err := NewProcessor(MyAppContext{}, []State[MyAppContext, OC, countsJC]{
+		{TriggerState: "work", Concurrency: 8, Exec: func(_ context.Context, _ MyAppContext, _ OC, jc countsJC) (countsJC, string, []KickRequest[countsJC], error) {
+			for i := 0; i < 100; i++ {
+				jc.Counts.Map.mu.Lock()
+				jc.Counts.Map.m[fmt.Sprint(i)]++
+				jc.Counts.Map.mu.Unlock()
+			}
+			if jc.Step++; jc.Step == steps {
+				return jc, "done", nil, nil
+			}
+			return jc, "work", nil, nil
+		}},
+		{TriggerState: "done", Terminal: true},
+	}, s, nil)
+	require.NoError(t, err)
+	require.NoError(t, p.Exec(context.Background(), run))
+}
+
+func newCountsJC() countsJC {
+	jc := countsJC{Counts: new(struct{ Map lockedMap })}
+	jc.Counts.Map.m = map[string]int{}
+	return jc
+}
+
+// A type that locks itself must keep working while full writes run, whether each job has its own or all jobs
+// share one. A shared one must be saved for every job as it was at the end.
+func TestProcessor_SavesTypesThatLockThemselves(t *testing.T) {
+	t.Parallel()
+	const jobs, steps = 50, 20
+	for _, shared := range []bool{false, true} {
+		t.Run(fmt.Sprint("shared=", shared), func(t *testing.T) {
+			cp := filepath.Join(t.TempDir(), "state.json")
+			ws, run, err := NewJsonSerializer[MyOverallContext, countsJC](cp)
+			require.NoError(t, err)
+			jc, want := newCountsJC(), steps
+			for i := 0; i < jobs; i++ {
+				if !shared {
+					jc = newCountsJC()
+				}
+				run.AddJobWithState(jc, "work")
+			}
+			if shared {
+				want = jobs * steps
+			}
+			runCounts[MyOverallContext](t, ws, run, steps)
+			require.NoError(t, ws.Close())
+
+			_, saved, err := NewJsonSerializer[MyOverallContext, countsJC](cp)
+			require.NoError(t, err)
+			require.Len(t, saved.Jobs, jobs)
+			for id, j := range saved.Jobs {
+				require.Equal(t, want, j.C.Counts.Map.m["99"], id)
+			}
+		})
+	}
+}
+
+// Without a JsonSerializer nothing may read or keep the jobs' data.
+func TestProcessor_NilSerializerDoesNotEncodeJobs(t *testing.T) {
+	t.Parallel()
+	run := NewRun[MyOverallContext, countsJC]("nil", MyOverallContext{})
+	jc := newCountsJC()
+	for i := 0; i < 50; i++ {
+		run.AddJobWithState(jc, "work")
+	}
+	runCounts[MyOverallContext](t, nil, run, 20)
+	require.Equal(t, 50*20, jc.Counts.Map.m["99"])
+	require.Nil(t, run.encoded)
+}
+
+func TestProcessor_ExecFailsWhenJobCannotBeEncoded(t *testing.T) {
+	t.Parallel()
+	ws, run, err := NewJsonSerializer[MyOverallContext, any](filepath.Join(t.TempDir(), "state.json"))
+	require.NoError(t, err)
+	run.AddJobWithState(func() {}, "work")
+	states := []State[MyAppContext, MyOverallContext, any]{
+		{TriggerState: "work", Concurrency: 1, Exec: func(_ context.Context, _ MyAppContext, _ MyOverallContext, jc any) (any, string, []KickRequest[any], error) {
+			t.Error("a step ran that can't be saved")
+			return nil, "done", nil, nil
+		}},
+		{TriggerState: "done", Terminal: true},
+	}
+	p, err := NewProcessor(MyAppContext{}, states, ws, nil)
+	require.NoError(t, err)
+	require.ErrorContains(t, p.Exec(context.Background(), run), "encode job")
+}
+
+type sharingJC struct {
+	At     time.Time
+	Any    any
+	Counts map[string]int
+	Hidden *int `json:"-"`
+}
+
+// Kicks that share data with their parent and with each other, one of them running at a time, must get and save
+// that data as it is.
+func TestProcessor_KicksMaySharePartsOfTheirContext(t *testing.T) {
+	t.Parallel()
+	cp := filepath.Join(t.TempDir(), "state.json")
+	ws, run, err := NewJsonSerializer[MyOverallContext, sharingJC](cp)
+	require.NoError(t, err)
+	now, hidden := time.Now(), 0
+	run.AddJobWithState(sharingJC{At: now, Any: map[string]any{"a": []any{1.0}}, Counts: map[string]int{}, Hidden: &hidden}, "parent")
+	states := []State[MyAppContext, MyOverallContext, sharingJC]{
+		{TriggerState: "parent", Concurrency: 1, Exec: func(_ context.Context, _ MyAppContext, _ MyOverallContext, jc sharingJC) (sharingJC, string, []KickRequest[sharingJC], error) {
+			jc.Counts["n"] = 7
+			return jc, "done", []KickRequest[sharingJC]{{C: jc, State: "kick"}, {C: jc, State: "kick"}}, nil
+		}},
+		{TriggerState: "kick", Concurrency: 1, Exec: func(_ context.Context, _ MyAppContext, _ MyOverallContext, jc sharingJC) (sharingJC, string, []KickRequest[sharingJC], error) {
+			jc.Counts["n"]++
+			*jc.Hidden++
+			jc.Any.(map[string]any)["a"].([]any)[0] = 9.0
+			return jc, "done", nil, nil
+		}},
+		{TriggerState: "done", Terminal: true},
+	}
+	p, err := NewProcessor(MyAppContext{}, states, ws, nil)
+	require.NoError(t, err)
+	require.NoError(t, p.Exec(context.Background(), run))
+	require.NoError(t, ws.Close())
+	require.Equal(t, 2, hidden)
+
+	_, saved, err := NewJsonSerializer[MyOverallContext, sharingJC](cp)
+	require.NoError(t, err)
+	require.Len(t, saved.Jobs, 3)
+	for id, j := range saved.Jobs {
+		require.True(t, now.Equal(j.C.At), id)
+		require.Equal(t, 9, j.C.Counts["n"], id)
+		require.Equal(t, map[string]any{"a": []any{9.0}}, j.C.Any, id)
+	}
 }

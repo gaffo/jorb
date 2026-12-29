@@ -72,15 +72,17 @@ func TestProcessor_PersistsParentAndKicksTogether(t *testing.T) {
 	}
 }
 
+// A full write takes the encoded jobs at any moment. They must never have a finished job without its kicks.
 func TestProcessor_SnapshotNeverShowsDoneParentWithoutKicks(t *testing.T) {
 	t.Parallel()
 
 	const parents, kicks = 20, 2000
-	r := NewRun[MyOverallContext, MyJobContext]("snapshots", MyOverallContext{})
+	ws, r, err := NewJsonSerializer[MyOverallContext, MyJobContext](filepath.Join(t.TempDir(), "run.json"))
+	require.NoError(t, err)
 	for i := 0; i < parents; i++ {
 		r.AddJob(MyJobContext{})
 	}
-	p, err := NewProcessor(MyAppContext{}, kickStates(kicks, STATE_DONE), nil, nil)
+	p, err := NewProcessor(MyAppContext{}, kickStates(kicks, STATE_DONE), ws, nil)
 	require.NoError(t, err)
 
 	execDone := make(chan error, 1)
@@ -95,17 +97,18 @@ func TestProcessor_SnapshotNeverShowsDoneParentWithoutKicks(t *testing.T) {
 		}
 		doneParents, children := 0, 0
 		r.m.Lock()
-		for id, job := range r.Jobs {
+		for id, job := range r.encoded {
 			if strings.Contains(id, "->") {
 				children++
-			} else if job.State == STATE_DONE {
+			} else if bytes.Contains(job, []byte(`"State":"`+STATE_DONE+`"`)) {
 				doneParents++
 			}
 		}
 		r.m.Unlock()
 		require.Equal(t, doneParents*kicks, children)
 	}
-	require.Len(t, r.Jobs, parents*(1+kicks))
+	require.Len(t, r.encoded, parents*(1+kicks))
+	require.NoError(t, ws.Close())
 }
 
 func TestJsonSerializer_CutLogNeverLosesKicks(t *testing.T) {
