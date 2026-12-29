@@ -241,9 +241,18 @@ A status listener is told how many jobs are waiting, executing and completed in 
 jorb logs with slog, and it's VERY spammy at Info level. `slog.SetLogLoggerLevel(slog.LevelWarn)` hides that, unless you replaced slog's default logger.
 
 # Persistence (JsonSerializer)
-Use `NewJsonSerializer` with a checkpoint file path and `JsonSerializerConfig{}`, pass the returned `*JsonSerializer` and `*Run` into `NewProcessor`, and call `Close()` on shutdown so the final checkpoint is written and incremental JSONL files are merged away. That gives incremental JSONL appends on each completion plus periodic full checkpoints.
+Each time a job finishes a step, the update is added to a log next to the state file. The whole state file is rewritten in the background while jobs run, one write after another, so your jobs don't wait for it. `Close()` writes it one last time.
 
-If you do not need disk persistence, use `NilSerializer` as the persistence argument (no-op append/checkpoint).
+If saving fails, say because the disk is full, the program stops, because carrying on would lose work. The logs stay on disk and the next start picks them up.
+
+What you can lose:
+
+* **App crash or `kill -9`:** nothing that was saved, once the state file exists. It is first written when the first job finishes a step. If you crash before that, the next start is an empty run and you add your jobs again.
+* **Power cut or OS crash:** possibly the updates since the state file was last rewritten.
+
+If a crash cuts off the last line of a log, `NewJsonSerializer` returns an error with the file and line number. That update was never fully saved, so delete the line and start again.
+
+If you don't need to resume, use `NilSerializer`, which saves nothing.
 
 # Processor
 This does all the work: construct it with an app context and states, then `Exec` a run. It blocks until processing finishes, invoking exec functions, JSON persistence, and the status listener as needed.
@@ -252,9 +261,7 @@ This does all the work: construct it with an app context and states, then `Exec`
 This is super alpha software. I am point releasing it every breaking change at the v0.0.x level. 
 
 There are several places where I just log.Fatal if the app is in an invalid state especially if a unknown state string is found. The nice thing
-is the app tries to checkpoint the run file state every job completion, so you usually lose little information.
-
-State saving: about that, work is definitely queueing up before it gets serialized. I need to optimize this better with batching so I'm not doing as many expensive saves.
+is every job completion goes to the log, so you usually lose little information.
 
 Throughput: speaking of throughput, there's definitely room for improvement here.  Too much work is getting queued up for the processors. 
 Too much work is stacking up on the return queue.
