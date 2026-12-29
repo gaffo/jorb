@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math/big"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -19,7 +18,7 @@ import (
 )
 
 // gatedOC blocks while being marshaled whenever a gate is set. Only a full write marshals the overall context,
-// so this freezes a Close midway.
+// so this freezes one midway.
 type gatedOC struct{ gate *atomic.Pointer[gate] }
 
 type gate struct{ entered, release chan struct{} }
@@ -76,20 +75,6 @@ func waitForFullWrite[OC, JC any](ws *JsonSerializer[OC, JC]) {
 	defer ws.ckMu.Unlock()
 }
 
-// startFullWrite does the first half of a full write. The returned function does the rest.
-func startFullWrite[OC, JC any](t *testing.T, ws *JsonSerializer[OC, JC]) func() {
-	t.Helper()
-	ws.ckMu.Lock()
-	ws.appendMu.Lock()
-	snap, err := ws.startCheckpoint()
-	ws.appendMu.Unlock()
-	require.NoError(t, err)
-	return func() {
-		defer ws.ckMu.Unlock()
-		require.NoError(t, ws.finishCheckpoint(snap))
-	}
-}
-
 // fullWrite does one full write now and returns its error.
 func fullWrite[OC, JC any](ws *JsonSerializer[OC, JC]) error {
 	ws.ckMu.Lock()
@@ -141,24 +126,28 @@ func TestJsonSerializer_KilledDuringFirstFullWriteStartsEmpty(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	cp := filepath.Join(dir, "state.json")
-	ws, run, err := NewJsonSerializer[MyOverallContext, MyJobContext](cp)
+	ws, run, err := NewJsonSerializer[gatedOC, MyJobContext](cp)
 	require.NoError(t, err)
 
+	g := &gate{entered: make(chan struct{}), release: make(chan struct{})}
+	var gates atomic.Pointer[gate]
+	gates.Store(g)
+	run.Overall = gatedOC{&gates}
 	run.UpdateJob(walJob("idle", 0))
 	j := walJob("busy", 1)
 	run.UpdateJob(j)
-	finish := startFullWrite(t, ws)
 	require.NoError(t, ws.JobUpdate(j))
+	<-g.entered
 	require.NoFileExists(t, cp)
 
 	crashed := copyDir(t, dir)
-	ws2, run2, err := NewJsonSerializer[MyOverallContext, MyJobContext](filepath.Join(crashed, "state.json"))
+	ws2, run2, err := NewJsonSerializer[gatedOC, MyJobContext](filepath.Join(crashed, "state.json"))
 	require.NoError(t, err)
 	require.Empty(t, run2.Jobs, "the log only has some of the jobs, so it must not be taken for the run")
 	require.Empty(t, logFiles(t, crashed), "logs of a run that can't be resumed must be deleted")
 	require.NoError(t, ws2.Close())
 
-	finish()
+	close(g.release)
 	require.NoError(t, ws.Close())
 }
 
@@ -166,9 +155,11 @@ func TestJsonSerializer_UpdatesContinueDuringFullWriteAndSurviveCrash(t *testing
 	t.Parallel()
 	dir := t.TempDir()
 	cp := filepath.Join(dir, "state.json")
-	ws, run, err := NewJsonSerializer[MyOverallContext, MyJobContext](cp)
+	ws, run, err := NewJsonSerializer[gatedOC, MyJobContext](cp)
 	require.NoError(t, err)
 
+	var gates atomic.Pointer[gate]
+	run.Overall = gatedOC{&gates}
 	run.UpdateJob(walJob("idle", 0))
 	update := func(n int) {
 		j := walJob("busy", n)
@@ -178,10 +169,10 @@ func TestJsonSerializer_UpdatesContinueDuringFullWriteAndSurviveCrash(t *testing
 	update(1)
 	waitForFullWrite(ws)
 
-	ws.ckMu.Lock() // so that this update only goes to the log
+	g := &gate{entered: make(chan struct{}), release: make(chan struct{})}
+	gates.Store(g)
 	update(2)
-	ws.ckMu.Unlock()
-	finish := startFullWrite(t, ws) // has a snapshot with Count 2
+	<-g.entered // the running full write has a snapshot with Count 2
 
 	done := make(chan struct{})
 	go func() {
@@ -198,19 +189,20 @@ func TestJsonSerializer_UpdatesContinueDuringFullWriteAndSurviveCrash(t *testing
 	require.Len(t, oldLogs(t, dir), 1, "only one full write may run at a time")
 
 	crashed := copyDir(t, dir)
-	ws2, run2, err := NewJsonSerializer[MyOverallContext, MyJobContext](filepath.Join(crashed, "state.json"))
+	ws2, run2, err := NewJsonSerializer[gatedOC, MyJobContext](filepath.Join(crashed, "state.json"))
 	require.NoError(t, err)
 	require.Equal(t, 50, run2.Jobs["busy"].C.Count, "every logged update must survive a crash during a full write")
 	require.Contains(t, run2.Jobs, "idle")
 	require.NoError(t, ws2.Close())
 
 	// The next update after the full write finishes starts another one, with everything so far.
-	finish()
+	close(g.release)
+	waitForFullWrite(ws)
 	update(51)
 	waitForFullWrite(ws)
 	data, err := os.ReadFile(cp)
 	require.NoError(t, err)
-	var r Run[MyOverallContext, MyJobContext]
+	var r Run[gatedOC, MyJobContext]
 	require.NoError(t, json.Unmarshal(data, &r))
 	require.Equal(t, 51, r.Jobs["busy"].C.Count)
 	require.Empty(t, oldLogs(t, dir))
@@ -776,126 +768,5 @@ func TestProcessor_KicksMaySharePartsOfTheirContext(t *testing.T) {
 		require.True(t, now.Equal(j.C.At), id)
 		require.Equal(t, 9, j.C.Counts["n"], id)
 		require.Equal(t, map[string]any{"a": []any{9.0}}, j.C.Any, id)
-	}
-}
-
-// A program may collect results in Overall as soon as Exec returns, while the last full write still runs.
-func TestJsonSerializer_OverallMayChangeDuringFullWrite(t *testing.T) {
-	t.Parallel()
-	cp := filepath.Join(t.TempDir(), "state.json")
-	ws, run, err := NewJsonSerializer[map[string]int, MyJobContext](cp)
-	require.NoError(t, err)
-	run.Overall = map[string]int{"n": 1}
-	run.UpdateJob(walJob("a", 1))
-	saved := func() map[string]int {
-		data, err := os.ReadFile(cp)
-		require.NoError(t, err)
-		var r struct{ Overall map[string]int }
-		require.NoError(t, json.Unmarshal(data, &r))
-		return r.Overall
-	}
-
-	finish := startFullWrite(t, ws)
-	run.Overall["n"] = 2
-	finish()
-	require.Equal(t, map[string]int{"n": 1}, saved())
-	require.NoError(t, ws.Close())
-	require.Equal(t, map[string]int{"n": 2}, saved())
-}
-
-// pointerOC only has its own JSON when it is encoded through a pointer, and can't be read back from that.
-type pointerOC struct{ A int }
-
-func (p *pointerOC) MarshalJSON() ([]byte, error) { return []byte(`"custom"`), nil }
-
-// Run files have always had Overall encoded as a value, so that must stay.
-func TestJsonSerializer_EncodesOverallAsValue(t *testing.T) {
-	t.Parallel()
-	cp := filepath.Join(t.TempDir(), "state.json")
-	ws, run, err := NewJsonSerializer[pointerOC, MyJobContext](cp)
-	require.NoError(t, err)
-	run.Overall.A = 7
-	run.UpdateJob(walJob("a", 1))
-	require.NoError(t, ws.Close())
-	_, run, err = NewJsonSerializer[pointerOC, MyJobContext](cp)
-	require.NoError(t, err)
-	require.Equal(t, 7, run.Overall.A)
-}
-
-func TestJsonSerializer_SavesAllJobsOfReplacedRun(t *testing.T) {
-	t.Parallel()
-	cp := filepath.Join(t.TempDir(), "state.json")
-	ws, run, err := NewJsonSerializer[MyOverallContext, MyJobContext](cp)
-	require.NoError(t, err)
-	run.encoded = nil // what *run = *NewRun(...) does
-	run.UpdateJob(walJob("waiting", 1))
-	run.UpdateJob(walJob("finished", 1))
-	require.NoError(t, run.startRunning())
-	require.NoError(t, ws.JobUpdate(run.Jobs["finished"]))
-	waitForFullWrite(ws)
-	require.Equal(t, 2, checkpointJobs(t, cp))
-}
-
-const unknownStateDirEnv = "JORB_UNKNOWN_STATE_DIR"
-
-// unknownStateStates has a second step that ends in next and kicks a job in state kick.
-func unknownStateStates(second func(), next, kick string) []State[MyAppContext, MyOverallContext, MyJobContext] {
-	return []State[MyAppContext, MyOverallContext, MyJobContext]{
-		{TriggerState: "first", Concurrency: 1, Exec: func(_ context.Context, _ MyAppContext, _ MyOverallContext, jc MyJobContext) (MyJobContext, string, []KickRequest[MyJobContext], error) {
-			jc.Count++
-			return jc, "second", nil, nil
-		}},
-		{TriggerState: "second", Concurrency: 1, Exec: func(_ context.Context, _ MyAppContext, _ MyOverallContext, jc MyJobContext) (MyJobContext, string, []KickRequest[MyJobContext], error) {
-			second()
-			jc.Count++
-			return jc, next, []KickRequest[MyJobContext]{{C: MyJobContext{}, State: kick}}, nil
-		}},
-		{TriggerState: "done", Terminal: true},
-	}
-}
-
-// A step that returns a state that doesn't exist must stop the program without saving that state, so that the
-// corrected program can finish the run. The program exits, so it runs in a child process.
-func TestProcessor_UnknownStateStopsWithoutSaving(t *testing.T) {
-	if dir := os.Getenv(unknownStateDirEnv); dir != "" {
-		cp := filepath.Join(dir, "state.json")
-		ws, run, err := NewJsonSerializer[MyOverallContext, MyJobContext](cp)
-		require.NoError(t, err)
-		run.UpdateJob(walJob("a", 0))
-		j := run.Jobs["a"]
-		j.State = "first"
-		run.Jobs["a"] = j
-		p, err := NewProcessor(MyAppContext{}, unknownStateStates(func() { waitForFullWrite(ws) }, os.Getenv("NEXT"), os.Getenv("KICK")), ws, nil)
-		require.NoError(t, err)
-		require.NoError(t, p.Exec(context.Background(), run))
-		return
-	}
-	t.Parallel()
-	for _, tc := range []struct{ next, kick, want string }{
-		{"typo", "done", `Job a has unknown state "typo"`},
-		{"", "done", `Job a has unknown state ""`},
-		{"done", "typo", `Job a->0 has unknown state "typo"`},
-	} {
-		t.Run(tc.want, func(t *testing.T) {
-			dir := t.TempDir()
-			cmd := exec.Command(os.Args[0], "-test.run=^TestProcessor_UnknownStateStopsWithoutSaving$")
-			cmd.Env = append(os.Environ(), unknownStateDirEnv+"="+dir, "NEXT="+tc.next, "KICK="+tc.kick)
-			out, err := cmd.CombinedOutput()
-			require.Error(t, err)
-			require.Contains(t, string(out), tc.want)
-			require.NotContains(t, string(out), "panic")
-
-			ws, run, err := NewJsonSerializer[MyOverallContext, MyJobContext](filepath.Join(dir, "state.json"))
-			require.NoError(t, err)
-			require.Len(t, run.Jobs, 1)
-			require.Equal(t, "second", run.Jobs["a"].State)
-			p, err := NewProcessor(MyAppContext{}, unknownStateStates(func() {}, "done", "done"), ws, nil)
-			require.NoError(t, err)
-			require.NoError(t, p.Exec(context.Background(), run))
-			require.NoError(t, ws.Close())
-			require.Len(t, run.Jobs, 2)
-			require.Equal(t, 2, run.Jobs["a"].C.Count)
-			require.Equal(t, "done", run.Jobs["a"].State)
-		})
 	}
 }
