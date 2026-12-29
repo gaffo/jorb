@@ -69,19 +69,18 @@ func wireJobs() map[string][]Job[wireJob] {
 	}
 }
 
-// openWireRun opens a new run in dir and fills it with the jobs that belong in the checkpoint file.
-func openWireRun(t *testing.T, dir string) *JsonSerializer[wireOverall, wireJob] {
+// saveWireCheckpoint creates a run in dir with the jobs that belong in the checkpoint file, and closes it.
+// Closing a run writes its checkpoint and leaves no log behind.
+func saveWireCheckpoint(t *testing.T, dir string) {
 	t.Helper()
 	ws, r, err := NewJsonSerializer[wireOverall, wireJob](filepath.Join(dir, checkpointFile))
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = ws.Close() })
 	r.Name = "wire"
 	r.Overall = wireOC
 	for _, j := range wireJobs()[checkpointFile] {
 		r.Jobs[j.Id] = j
 	}
-	require.NoError(t, ws.CheckpointSync())
-	return ws
+	require.NoError(t, ws.Close())
 }
 
 // TestWireFormat_Generate writes the files in wireDir. It only runs when WIRE_FORMAT_OUT names a folder, and
@@ -95,14 +94,16 @@ func TestWireFormat_Generate(t *testing.T) {
 		t.Skip("WIRE_FORMAT_OUT is not set")
 	}
 	dir := t.TempDir()
-	ws := openWireRun(t, dir)
+	saveWireCheckpoint(t, dir)
 	copyFile(t, filepath.Join(dir, checkpointFile), filepath.Join(out, checkpointFile))
 	for _, name := range []string{firstSetAsideFile, secondSetAsideFile, logFile} {
-		require.NoError(t, ws.CheckpointSync()) // empties the log
+		ws, _, err := NewJsonSerializer[wireOverall, wireJob](filepath.Join(dir, checkpointFile))
+		require.NoError(t, err)
 		for _, j := range wireJobs()[name] {
 			require.NoError(t, ws.JobUpdate(j))
 		}
 		copyFile(t, filepath.Join(dir, logFile), filepath.Join(out, name))
+		require.NoError(t, ws.Close()) // removes the log, so the next one starts empty
 	}
 }
 
@@ -165,13 +166,16 @@ func TestWireFormat_WritesReleasedFormat(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	ws := openWireRun(t, dir)
+	saveWireCheckpoint(t, dir)
 	want, err := os.ReadFile(filepath.Join(wireDir, checkpointFile))
 	require.NoError(t, err)
 	got, err := os.ReadFile(filepath.Join(dir, checkpointFile))
 	require.NoError(t, err)
 	require.JSONEq(t, string(want), string(got))
 
+	ws, _, err := NewJsonSerializer[wireOverall, wireJob](filepath.Join(dir, checkpointFile))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ws.Close() })
 	for _, name := range []string{firstSetAsideFile, secondSetAsideFile, logFile} {
 		jobs := wireJobs()[name]
 		wantLines := readLines(t, filepath.Join(wireDir, name))
@@ -211,12 +215,14 @@ func TestWireFormat_RealRunUsesOnlyKnownFields(t *testing.T) {
 	var dir string
 	var ws *JsonSerializer[wireOverall, wireJob]
 	lines := untilLogged(t, func() string {
+		if ws != nil {
+			require.NoError(t, ws.Close()) // from the previous attempt
+		}
 		dir = t.TempDir()
 		var r *Run[wireOverall, wireJob]
 		var err error
 		ws, r, err = NewJsonSerializer[wireOverall, wireJob](filepath.Join(dir, checkpointFile))
 		require.NoError(t, err)
-		t.Cleanup(func() { _ = ws.Close() })
 		r.AddJob(wireJob{Count: failOnce})
 		for i := 0; i < 10; i++ {
 			r.AddJob(wireJob{Count: i})
@@ -233,7 +239,7 @@ func TestWireFormat_RealRunUsesOnlyKnownFields(t *testing.T) {
 		requireJobFields(t, record["job"])
 	}
 
-	require.NoError(t, ws.CheckpointSync())
+	require.NoError(t, ws.Close())
 	data, err := os.ReadFile(filepath.Join(dir, checkpointFile))
 	require.NoError(t, err)
 	run := requireFields(t, data, "Name", "Jobs", "Overall")
