@@ -171,12 +171,8 @@ func (s stateStorage[AC, OC, JC]) runJob(job Job[JC]) {
 
 func (s stateStorage[AC, OC, JC]) queueJob(job Job[JC]) {
 	s.stateStatusMap[job.State].Waiting += 1
-	// Since we pull queued jobs from the end of the slice, we should put new jobs at the front
-	// to ensure fairness (jobs that come later only get processed after already waiting jobs)
-	// If this was in the hot loop (happening thousands of times per second), the memory re-alloc here wouldn't be great
-	// However, typically work involved in state transitions is 4+ orders of magnitude lower than the actual work
-	// being done, so the simplicity is preferred compared to some sort of more elegant resizing ring buffer
-	s.stateWaitingJobsMap[job.State] = append([]Job[JC]{job}, s.stateWaitingJobsMap[job.State]...)
+	// First in, first out, so jobs that come later only get processed after already waiting jobs.
+	s.stateWaitingJobsMap[job.State] = append(s.stateWaitingJobsMap[job.State], job)
 }
 
 func (s stateStorage[AC, OC, JC]) completeJob(job Job[JC]) {
@@ -215,13 +211,14 @@ func (s stateStorage[AC, OC, JC]) runNextWaitingJob(state string) {
 	s.stateStatusMap[state].Executing -= 1
 
 	// There are no waiting jobs for the state, so we have nothing to queue
-	waitingJobCount := len(s.stateWaitingJobsMap[state])
-	if waitingJobCount == 0 {
+	if len(s.stateWaitingJobsMap[state]) == 0 {
 		return
 	}
 
-	job := s.stateWaitingJobsMap[state][waitingJobCount-1]
-	s.stateWaitingJobsMap[state] = s.stateWaitingJobsMap[state][0 : waitingJobCount-1]
+	waiting := s.stateWaitingJobsMap[state]
+	job := waiting[0]
+	waiting[0] = Job[JC]{} // waiting[1:] still has this job in its array, so without this its memory is never freed
+	s.stateWaitingJobsMap[state] = waiting[1:]
 	s.stateStatusMap[job.State].Waiting -= 1
 
 	s.runJob(job)
@@ -297,7 +294,9 @@ func (p *Processor[AC, OC, JC]) init() {
 func (p *Processor[AC, OC, JC]) Exec(ctx context.Context, r *Run[OC, JC]) error {
 	p.init()
 
-	r.setRunning(true)
+	if err := r.startRunning(); err != nil {
+		return err
+	}
 	defer r.setRunning(false)
 
 	if p.stateStorage.allJobsAreTerminal(r) {
@@ -374,25 +373,40 @@ func (p *Processor[AC, OC, JC]) process(ctx context.Context, r *Run[OC, JC], wg 
 	}
 }
 
+// handleReturn is called with the result of each Exec. It stores and saves the job and the jobs it kicked. Then it
+// gives the worker that is free now the next job waiting for that state, and passes the saved jobs on to their next
+// states. It reports whether the status counts changed.
+//
+// A job and its kicks must be stored and saved together. A job that is saved as done never runs again, so
+// if it were saved without its kicks, nothing would ever create them.
+//
+// The process exits if saving fails, because carrying on would do work that a restart could not recover.
 func (p *Processor[AC, OC, JC]) handleReturn(r *Run[OC, JC], completedJob Return[JC]) bool {
-	p.stateStorage.runNextWaitingJob(completedJob.PriorState)
-
-	r.UpdateJob(completedJob.Job)
-	p.stateStorage.processJob(completedJob.Job)
-
+	// Kicked jobs are named after their parent and position, so a parent that runs again after a crash adds no
+	// duplicate entries to the run, but kicks that were already saved can run as well as the new ones.
+	kicked := make([]Job[JC], 0, len(completedJob.KickRequests)+1)
 	for idx, kickRequest := range completedJob.KickRequests {
-		job := Job[JC]{
+		kicked = append(kicked, Job[JC]{
 			Id:          fmt.Sprintf("%s->%d", completedJob.Job.Id, idx),
 			C:           kickRequest.C,
 			State:       kickRequest.State,
 			StateErrors: map[string][]string{},
-		}
-		r.UpdateJob(job)
-		p.stateStorage.processJob(job)
+		})
 	}
+	// The parent goes last because a crash can cut the log short. If any kick is missing, so is the parent's
+	// new state, and on restart the parent runs again and kicks them all.
+	updated := append(kicked, completedJob.Job)
 
-	if err := p.persistAfterCompletion(r, completedJob); err != nil {
+	r.updateJobs(updated)
+	// Save before any other Exec starts. That Exec may change data it shares with these jobs while they are being
+	// saved. And if it is the next Exec of one of them, a crash before the save would lose what it started from.
+	if err := p.serializer.JobUpdate(updated...); err != nil {
 		log.Fatalf("Error serializing, aborting now to not lose work: %v", err)
+	}
+	p.stateStorage.runNextWaitingJob(completedJob.PriorState)
+	p.stateStorage.processJob(completedJob.Job)
+	for _, job := range kicked {
+		p.stateStorage.processJob(job)
 	}
 
 	return completedJob.PriorState != completedJob.Job.State || len(completedJob.KickRequests) > 0
@@ -400,26 +414,6 @@ func (p *Processor[AC, OC, JC]) handleReturn(r *Run[OC, JC], completedJob Return
 
 func (p *Processor[AC, OC, JC]) updateStatus() {
 	p.statusListener.StatusUpdate(p.stateStorage.getStatusCounts())
-}
-
-// persistAfterCompletion appends one record per touched job; [JsonSerializer] schedules checkpoints internally after appends.
-func (p *Processor[AC, OC, JC]) persistAfterCompletion(r *Run[OC, JC], completed Return[JC]) error {
-	w := p.serializer
-	if err := w.JobUpdate(completed.Job); err != nil {
-		return err
-	}
-	for idx, kr := range completed.KickRequests {
-		kJob := Job[JC]{
-			Id:          fmt.Sprintf("%s->%d", completed.Job.Id, idx),
-			C:           kr.C,
-			State:       kr.State,
-			StateErrors: map[string][]string{},
-		}
-		if err := w.JobUpdate(kJob); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (p *Processor[AC, OC, JC]) shutdown() {

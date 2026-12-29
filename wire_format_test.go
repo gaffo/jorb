@@ -198,7 +198,10 @@ func TestWireFormat_KickedJobRecords(t *testing.T) {
 		r.AddJob(wireJob{})
 		p, err := NewProcessor(struct{}{}, states, ws, nil)
 		require.NoError(t, err)
-		require.NoError(t, p.Exec(context.Background(), r))
+		ws.fullWriteMu.Lock() // no full write can start, so the log stays where it is
+		err = p.Exec(context.Background(), r)
+		ws.fullWriteMu.Unlock()
+		require.NoError(t, err)
 		return filepath.Join(dir, logFile)
 	})
 	for _, line := range lines {

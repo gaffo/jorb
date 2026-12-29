@@ -848,8 +848,8 @@ func TestProcessor_DLQ(t *testing.T) {
 }
 
 // TestProcessor_JsonSerializer_RestartPreservesRun exercises the real persistence path:
-// Processor completion → persistAfterCompletion → Serializer.JobUpdate on the live run,
-// then process exit without an explicit CheckpointSync so restart must recover via checkpoint + JSONL replay.
+// Processor completion → Serializer.JobUpdate on the live run,
+// then Close and reopen.
 func TestProcessor_JsonSerializer_RestartPreservesRun(t *testing.T) {
 	t.Parallel()
 
@@ -1310,7 +1310,7 @@ func TestProcessor_HighThroughputNoOpJobs(t *testing.T) {
 	t.Logf("processed %d jobs through 3 states in %v", jobCount, elapsed)
 }
 
-func TestProcessor_CheckpointNotTriggeredDuringProcessing(t *testing.T) {
+func TestProcessor_NothingWrittenBeforeFirstUpdate(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -1346,11 +1346,6 @@ func TestProcessor_CheckpointNotTriggeredDuringProcessing(t *testing.T) {
 	p, err := NewProcessor(MyAppContext{}, states, ws, nil)
 	require.NoError(t, err)
 
-	// Record checkpoint mtime after init (materializeCleanIncremental writes one)
-	initStat, err := os.Stat(statePath)
-	require.NoError(t, err)
-	initMtime := initStat.ModTime()
-
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -1362,10 +1357,8 @@ func TestProcessor_CheckpointNotTriggeredDuringProcessing(t *testing.T) {
 	// Wait for all jobs to be executing (blocked on gate)
 	time.Sleep(100 * time.Millisecond)
 
-	// Checkpoint mtime should not have changed — timer is 1 hour, no kick from JobUpdate
-	afterStat, err := os.Stat(statePath)
-	require.NoError(t, err)
-	require.Equal(t, initMtime, afterStat.ModTime(), "checkpoint should not have been rewritten while jobs are in-flight with long CheckpointInterval")
+	_, err = os.Stat(statePath)
+	require.ErrorIs(t, err, os.ErrNotExist, "nothing should be written before the first job update")
 
 	// Release all jobs
 	gate.Unlock()
@@ -1377,24 +1370,18 @@ func TestProcessor_CheckpointNotTriggeredDuringProcessing(t *testing.T) {
 		require.Equal(t, STATE_DONE, j.State)
 	}
 
-	// Incremental file should exist before Close (jobs were appended)
-	incrementalPath := filepath.Join(dir, "state.incremental.jsonl")
-	_, err = os.Stat(incrementalPath)
-	require.NoError(t, err, "incremental JSONL should exist before Close")
-
 	// Close should write final checkpoint and clean up incremental files
 	require.NoError(t, ws.Close())
 
-	// Checkpoint should have been updated
-	finalStat, err := os.Stat(statePath)
-	require.NoError(t, err)
-	require.True(t, finalStat.ModTime().After(initMtime), "Close must write a final checkpoint")
+	_, err = os.Stat(statePath)
+	require.NoError(t, err, "Close must write a final checkpoint")
 
-	// Sealed segments should be cleaned up
+	// The old log should be gone
 	matches, _ := filepath.Glob(filepath.Join(dir, "state.incremental.sealed.*.jsonl"))
-	require.Empty(t, matches, "sealed segments should be removed after Close")
+	require.Empty(t, matches, "the old log should be removed after Close")
 
-	// Active incremental file may exist but should be empty (re-created by checkpoint)
+	// The current log may exist, but it must be empty
+	incrementalPath := filepath.Join(dir, "state.incremental.jsonl")
 	info, err := os.Stat(incrementalPath)
 	if err == nil {
 		require.Equal(t, int64(0), info.Size(), "incremental JSONL should be empty after Close")
