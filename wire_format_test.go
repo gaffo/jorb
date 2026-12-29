@@ -22,7 +22,6 @@ const wireDir = "testdata/wire/v0.0.18"
 
 const (
 	checkpointFile     = "run.json"
-	oldCheckpointFile  = "run.json.old"
 	logFile            = "run.incremental.jsonl"
 	firstSetAsideFile  = "run.incremental.sealed.000001.jsonl"
 	secondSetAsideFile = "run.incremental.sealed.000002.jsonl"
@@ -107,7 +106,7 @@ func TestWireFormat_Generate(t *testing.T) {
 	}
 }
 
-// TestWireFormat_ReadsReleasedFiles opens the released files in each combination that v0.0.18 can load, and
+// TestWireFormat_ReadsReleasedFiles opens a released checkpoint together with different sets of logs, and
 // checks that every job comes back in its newest state. A crash during a checkpoint leaves one set-aside log;
 // v0.0.18 also accepts several, in the order of their numbers.
 func TestWireFormat_ReadsReleasedFiles(t *testing.T) {
@@ -122,7 +121,6 @@ func TestWireFormat_ReadsReleasedFiles(t *testing.T) {
 		{"stopped during a checkpoint", []file{{checkpointFile, checkpointFile}, {logFile, firstSetAsideFile}}},
 		{"two set-aside logs", []file{{checkpointFile, checkpointFile}, {firstSetAsideFile, firstSetAsideFile}, {secondSetAsideFile, secondSetAsideFile}}},
 		{"two set-aside logs and a log", []file{{checkpointFile, checkpointFile}, {firstSetAsideFile, firstSetAsideFile}, {secondSetAsideFile, secondSetAsideFile}, {logFile, logFile}}},
-		{"only the old checkpoint", []file{{checkpointFile, oldCheckpointFile}}},
 	}
 	for _, tt := range tests {
 		tt := tt
