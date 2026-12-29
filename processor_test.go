@@ -1376,9 +1376,9 @@ func TestProcessor_NothingWrittenBeforeFirstUpdate(t *testing.T) {
 	_, err = os.Stat(statePath)
 	require.NoError(t, err, "Close must write a final checkpoint")
 
-	// Sealed segments should be cleaned up
+	// The old log should be gone
 	matches, _ := filepath.Glob(filepath.Join(dir, "state.incremental.sealed.*.jsonl"))
-	require.Empty(t, matches, "sealed segments should be removed after Close")
+	require.Empty(t, matches, "the old log should be removed after Close")
 
 	// Active incremental file may exist but should be empty (re-created by checkpoint)
 	incrementalPath := filepath.Join(dir, "state.incremental.jsonl")

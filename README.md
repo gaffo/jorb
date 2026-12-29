@@ -170,18 +170,20 @@ You can use a nil one but I hook this up to a hash of progress bars per state to
 You have to have one cause I'm too lazy to deal with nil.
 
 # Persistence (JsonSerializer)
-Call `NewJsonSerializer` with a file path, pass the returned `*JsonSerializer` and `*Run` into `NewProcessor`, and call `Close()` on shutdown to write a final full save.
+Call `NewJsonSerializer` with a file path, pass the returned `*JsonSerializer` and `*Run` into `NewProcessor`, and call `Close()` on shutdown to write the whole run one last time.
 
-* **Starting:** opening a new run writes nothing. If there is no run file the returned run is empty, so seed your jobs. Otherwise you get the saved run back.
-* **Each job update** is appended to a write log next to the run file. If no full write is running, that update also copies the run in memory, starts a new log and kicks off a full write in the background. It never waits for the full write.
-* **Each full write** goes to a temp file, replaces the run file, then deletes the logs it covers. If one fails, its logs are kept and a later update retries it.
+* **Starting:** you get back the run saved in that file, continued from the last job update. If there is no file, the run is empty, so add your jobs. The file is created when the first job finishes a step.
+* **Each job update** is added to a log next to the run file, without waiting for anything else. The whole run file is rewritten in the background while jobs run, one rewrite at a time.
+* **If saving fails** (the disk is full, say), the processor exits, because carrying on would lose work. `CheckpointSync()` and `Close()` return the error. The logs stay on disk, and the next start picks them up.
 
 What you can lose:
 
-* **App crash or `kill -9`:** no saved updates, once the first full write has finished. Before that there is no run file, so the next start is empty and you seed again.
-* **Power loss or OS crash:** possibly the updates since the last full write, because log appends are not synced to the drive.
+* **App crash or `kill -9`:** no saved updates, once the run file exists. Before that the next start is empty and you add your jobs again.
+* **Power loss or OS crash:** possibly the updates since the last rewrite of the run file, because the log is not synced to the drive.
 
-Each exec gets its own copy of the maps, slices and pointers in your JC, so you can change them in place. Fields tagged `json:"-"`, unexported fields and types with their own `MarshalJSON` are shared, not copied.
+If a crash cuts the last line of a log short, `NewJsonSerializer` returns an error with the file and line number and changes nothing. That update was never saved, so delete the line and start again.
+
+Each exec gets its own copy of the maps, slices and pointers in your JC, so you can change them in place. Fields tagged `json:"-"`, unexported fields and types with their own `MarshalJSON` are not copied.
 
 If you do not need disk persistence, use `NilSerializer` as the persistence argument (no-op append/checkpoint).
 

@@ -2,6 +2,7 @@ package jorb
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"math/rand"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,7 +40,7 @@ func stepStates(steps int) []State[MyAppContext, MyOverallContext, scaleJC] {
 	}
 }
 
-func seedScaleJobs(run *Run[MyOverallContext, scaleJC], jobs int) {
+func seedScaleJobs[OC any](run *Run[OC, scaleJC], jobs int) {
 	pad := strings.Repeat("x", 1000)
 	for i := 0; i < jobs; i++ {
 		run.UpdateJob(Job[scaleJC]{
@@ -61,11 +63,11 @@ func (s ackSerializer) JobUpdate(job Job[scaleJC]) error {
 	return err
 }
 
-// TestKillChild is the process that TestProcessor_SurvivesKill starts and kills.
+// TestKillChild is the process that the tests below start and kill.
 func TestKillChild(t *testing.T) {
 	path := os.Getenv("JORB_KILL_CHILD")
 	if path == "" {
-		t.Skip("only runs as a child of TestProcessor_SurvivesKill")
+		t.Skip("only runs as a child of the tests in this file")
 	}
 	jobs, err := strconv.Atoi(os.Getenv("JORB_KILL_JOBS"))
 	require.NoError(t, err)
@@ -77,10 +79,68 @@ func TestKillChild(t *testing.T) {
 	if len(run.Jobs) == 0 {
 		seedScaleJobs(run, jobs)
 	}
+	if os.Getenv("JORB_KILL_BREAK") != "" {
+		// Save once, then put a folder in the way of the .tmp file so that every later full write fails.
+		require.NoError(t, ws.CheckpointSync())
+		require.NoError(t, os.Mkdir(path+".tmp", 0700))
+	}
 	p, err := NewProcessor(MyAppContext{}, stepStates(steps), ackSerializer{ws}, &NilStatusListener{})
 	require.NoError(t, err)
 	require.NoError(t, p.Exec(context.Background(), run))
 	require.NoError(t, ws.Close())
+}
+
+// killChild runs TestKillChild and calls onAck for each update it reports as saved. It kills the child after
+// killAfter of them, or lets it run if killAfter is 0. It returns what else the child printed and how it exited.
+func killChild(t *testing.T, path string, jobs, steps, killAfter int, onAck func(id string, steps int), env ...string) (string, error) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestKillChild$")
+	cmd.Env = append(os.Environ(), "JORB_KILL_CHILD="+path, fmt.Sprint("JORB_KILL_JOBS=", jobs), fmt.Sprint("JORB_KILL_STEPS=", steps))
+	cmd.Env = append(cmd.Env, env...)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	acks, other := 0, ""
+	for sc := bufio.NewScanner(out); sc.Scan(); {
+		f := strings.Fields(sc.Text())
+		if len(f) != 3 || f[0] != "ack" {
+			other += sc.Text() + "\n"
+			continue
+		}
+		n, err := strconv.Atoi(f[2])
+		require.NoError(t, err)
+		onAck(f[1], n)
+		if acks++; acks == killAfter {
+			require.NoError(t, cmd.Process.Kill())
+		}
+	}
+	err = cmd.Wait()
+	if killAfter > 0 && acks >= killAfter {
+		err = nil // it was killed, as asked
+	}
+	return other + stderr.String(), err
+}
+
+// removeTornLine does what the README tells people to do when a crash cut the last line of a log short: delete
+// that line. It fails the test if anything but an unfinished last line is wrong.
+func removeTornLine(t *testing.T, dir string, openErr error) {
+	t.Helper()
+	logs, err := filepath.Glob(filepath.Join(dir, "*.jsonl"))
+	require.NoError(t, err)
+	for _, path := range logs {
+		if !strings.Contains(openErr.Error(), filepath.Base(path)) {
+			continue
+		}
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.NotEqual(t, byte('\n'), data[len(data)-1], "a complete line is bad: %v", openErr)
+		require.ErrorContains(t, openErr, fmt.Sprintf("line %d:", bytes.Count(data, []byte("\n"))+1))
+		require.NoError(t, os.WriteFile(path, data[:bytes.LastIndexByte(data, '\n')+1], 0600))
+		return
+	}
+	require.NoError(t, openErr)
 }
 
 // Kills a process running the real processor again and again, resuming from its files each time. Every update
@@ -94,50 +154,30 @@ func TestProcessor_SurvivesKill(t *testing.T) {
 	path := filepath.Join(dir, "state.json")
 	rng := rand.New(rand.NewSource(1))
 	saved := map[string]int{}
-	total, midWrite := 0, 0
-
-	// runChild kills the child after killAfter acks, or lets it finish if killAfter is 0.
-	runChild := func(killAfter int) {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestKillChild$")
-		cmd.Env = append(os.Environ(), "JORB_KILL_CHILD="+path, fmt.Sprint("JORB_KILL_JOBS=", jobs), fmt.Sprint("JORB_KILL_STEPS=", steps))
-		var stderr strings.Builder
-		cmd.Stderr = &stderr
-		out, err := cmd.StdoutPipe()
-		require.NoError(t, err)
-		require.NoError(t, cmd.Start())
-		acks, other := 0, ""
-		for sc := bufio.NewScanner(out); sc.Scan(); {
-			f := strings.Fields(sc.Text())
-			if len(f) != 3 || f[0] != "ack" {
-				other += sc.Text() + "\n"
-				continue
-			}
-			n, err := strconv.Atoi(f[2])
-			require.NoError(t, err)
-			saved[f[1]] = n
-			if acks++; acks == killAfter {
-				require.NoError(t, cmd.Process.Kill())
-			}
-		}
-		err = cmd.Wait()
-		if killAfter == 0 || acks < killAfter {
-			require.NoError(t, err, "child failed: %s%s", other, stderr.String())
-		}
-		total += acks
+	total, midWrite, torn := 0, 0, 0
+	onAck := func(id string, n int) {
+		saved[id] = n
+		total++
 	}
 
 	for k := 0; k < kills; k++ {
-		runChild(1 + rng.Intn(maxAcks))
-		if sealed, _ := filepath.Glob(filepath.Join(dir, "*.sealed.*")); len(sealed) > 0 {
+		out, err := killChild(t, path, jobs, steps, 1+rng.Intn(maxAcks), onAck)
+		require.NoError(t, err, "child failed: %s", out)
+		if len(oldLogs(t, dir)) > 0 {
 			midWrite++
 		}
 		if _, err := os.Stat(path); os.IsNotExist(err) {
-			clear(saved) // killed before the first full checkpoint: the next start seeds again
+			clear(saved) // killed before the first full write finished: the next start seeds again
 			continue
 		}
 
 		// Look at a copy, so the next child does the real recovery.
 		ws, run, err := NewJsonSerializer[MyOverallContext, scaleJC](filepath.Join(copyDir(t, dir), "state.json"))
+		if err != nil {
+			torn++
+			removeTornLine(t, dir, err)
+			ws, run, err = NewJsonSerializer[MyOverallContext, scaleJC](filepath.Join(copyDir(t, dir), "state.json"))
+		}
 		require.NoError(t, err, "kill %d", k)
 		require.Len(t, run.Jobs, jobs, "kill %d", k)
 		lost := 0
@@ -149,9 +189,10 @@ func TestProcessor_SurvivesKill(t *testing.T) {
 		require.Zero(t, lost, "kill %d: jobs that went back to before a saved update", k)
 		require.NoError(t, ws.Close())
 	}
-	require.NotZero(t, midWrite, "no kill landed during a full checkpoint, so the test proved too little")
+	require.NotZero(t, midWrite, "no kill landed during a full write, so the test proved too little")
 
-	runChild(0)
+	out, err := killChild(t, path, jobs, steps, 0, onAck)
+	require.NoError(t, err, "child failed: %s", out)
 	_, run, err := NewJsonSerializer[MyOverallContext, scaleJC](path)
 	require.NoError(t, err)
 	require.Len(t, run.Jobs, jobs)
@@ -160,13 +201,58 @@ func TestProcessor_SurvivesKill(t *testing.T) {
 		require.Equal(t, steps, j.C.Steps, id)
 		require.Equal(t, steps, j.C.Tags["steps"], id)
 	}
-	t.Logf("%d kills, %d during a full checkpoint, %d saved updates, none lost", kills, midWrite, total)
+	t.Logf("%d kills, %d during a full write, %d left a cut-off last line, %d saved updates, none lost", kills, midWrite, torn, total)
 }
 
-// Runs many jobs through the real processor, then checks that what is on disk matches.
-func TestProcessor_LargeRunIsFastAndReloads(t *testing.T) {
+// The processor must stop the program when a full write fails, and leave every saved update on disk.
+func TestProcessor_StopsWhenFullWriteFails(t *testing.T) {
+	const jobs, steps = 500, 200
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	saved := map[string]int{}
+	total := 0
+	out, err := killChild(t, path, jobs, steps, 0, func(id string, n int) {
+		saved[id] = n
+		total++
+	}, "JORB_KILL_BREAK=1")
+	require.Error(t, err, "the program kept going")
+	require.Contains(t, out, "Error serializing")
+	require.Contains(t, out, "write state file")
+	require.NotZero(t, total)
+	require.Less(t, total, jobs*steps)
+
+	require.NoError(t, os.Remove(path+".tmp"))
+	_, run, err := NewJsonSerializer[MyOverallContext, scaleJC](path)
+	require.NoError(t, err)
+	require.Len(t, run.Jobs, jobs)
+	for id, n := range saved {
+		require.GreaterOrEqual(t, run.Jobs[id].C.Steps, n, id)
+	}
+}
+
+// Queueing must cost the same however many jobs are already waiting. Copying the waiting list for each new job
+// makes a 50,000-job run take minutes. This counts memory allocations instead of time, so a busy machine can't
+// change the result.
+func TestProcessor_QueueingDoesNotCopyWaitingJobs(t *testing.T) {
+	p, err := NewProcessor(MyAppContext{}, stepStates(1), &NilSerializer[MyOverallContext, scaleJC]{}, &NilStatusListener{})
+	require.NoError(t, err)
+	p.init()
+	n := 0
+	allocs := testing.AllocsPerRun(50_000, func() {
+		p.stateStorage.queueJob(Job[scaleJC]{State: "work", C: scaleJC{Steps: n}})
+		n++
+	})
+	require.Zero(t, allocs, "average allocations per queued job")
+	for i, j := range p.stateStorage.stateWaitingJobsMap["work"] {
+		require.Equal(t, i, j.C.Steps, "jobs must wait in the order they were queued")
+	}
+}
+
+// Runs many jobs through the real processor, then checks that what is on disk matches. The time limit only
+// catches a run that hangs or crawls, so it is far above the few seconds this takes on an idle machine.
+func TestProcessor_LargeRunReloads(t *testing.T) {
 	const jobs, steps = 50_000, 5
-	const budget = 30 * time.Second
+	const limit = 5 * time.Minute
 	dir := t.TempDir()
 	path := filepath.Join(dir, "state.json")
 	ws, run, err := NewJsonSerializer[MyOverallContext, scaleJC](path)
@@ -174,11 +260,12 @@ func TestProcessor_LargeRunIsFastAndReloads(t *testing.T) {
 	seedScaleJobs(run, jobs)
 	p, err := NewProcessor(MyAppContext{}, stepStates(steps), ws, &NilStatusListener{})
 	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
 	start := time.Now()
-	require.NoError(t, p.Exec(context.Background(), run))
+	require.NoError(t, p.Exec(ctx, run), "%d jobs took longer than %v", jobs, limit)
 	elapsed := time.Since(start)
 	t.Logf("%d jobs, %d updates in %v (%.0f/s)", jobs, jobs*steps, elapsed, float64(jobs*steps)/elapsed.Seconds())
-	require.Less(t, elapsed, budget, "%d jobs took too long: %v", jobs, elapsed)
 
 	check := func(name, path string) {
 		re, got, err := NewJsonSerializer[MyOverallContext, scaleJC](path)
@@ -191,20 +278,30 @@ func TestProcessor_LargeRunIsFastAndReloads(t *testing.T) {
 		}
 		require.NoError(t, re.Close())
 	}
-	waitIdle(ws) // copyDir needs files that are not being replaced
+	waitForFullWrite(ws) // copyDir needs files that are not being replaced
 	check("without Close", filepath.Join(copyDir(t, dir), "state.json"))
 	require.NoError(t, ws.Close())
 	check("after Close", path)
 }
 
-// Updates must stay cheap however big the run is, while full checkpoints run in the background.
+// countingOC counts full writes: each one marshals the overall context once.
+type countingOC struct{ fullWrites *atomic.Int64 }
+
+func (c countingOC) MarshalJSON() ([]byte, error) {
+	c.fullWrites.Add(1)
+	return []byte("{}"), nil
+}
+
+// Updates must stay cheap however big the run is, while full writes run in the background.
 func TestJsonSerializer_JobUpdateStaysFastAtScale(t *testing.T) {
 	for _, jobs := range []int{1_000, 50_000} {
 		t.Run(fmt.Sprintf("jobs=%d", jobs), func(t *testing.T) {
 			const updates = 50_000
 			const meanBudget = time.Millisecond
-			ws, run, err := NewJsonSerializer[MyOverallContext, scaleJC](filepath.Join(t.TempDir(), "state.json"))
+			ws, run, err := NewJsonSerializer[countingOC, scaleJC](filepath.Join(t.TempDir(), "state.json"))
 			require.NoError(t, err)
+			var fullWrites atomic.Int64
+			run.Overall = countingOC{&fullWrites}
 			seedScaleJobs(run, jobs)
 
 			took := make([]time.Duration, updates)
@@ -218,15 +315,15 @@ func TestJsonSerializer_JobUpdateStaysFastAtScale(t *testing.T) {
 				took[i] = time.Since(start)
 				sum += took[i]
 			}
-			waitIdle(ws)
-			fullWrites := ws.sealSeq
+			waitForFullWrite(ws)
+			count := fullWrites.Load()
 			require.NoError(t, ws.Close())
 
 			first, mean := took[0], sum/updates
 			sort.Slice(took, func(i, j int) bool { return took[i] < took[j] })
-			t.Logf("%d updates, %d full checkpoints: mean %v, first %v, p99 %v, max %v",
-				updates, fullWrites, mean, first, took[updates*99/100], took[updates-1])
-			require.NotZero(t, fullWrites)
+			t.Logf("%d updates, %d full writes: mean %v, first %v, p99 %v, max %v",
+				updates, count, mean, first, took[updates*99/100], took[updates-1])
+			require.NotZero(t, count)
 			require.Less(t, mean, meanBudget, "mean JobUpdate %v exceeds budget %v", mean, meanBudget)
 		})
 	}
