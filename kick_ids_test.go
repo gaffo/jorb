@@ -2,6 +2,7 @@ package jorb
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -195,4 +196,43 @@ func TestKickIDs_SameWhenFirstExecRunsAgain(t *testing.T) {
 
 	execKicks(t, r, nil, kickOnce(TRIGGER_STATE_NEW, STATE_DONE, STATE_DONE), terminalState(STATE_DONE))
 	requireJobNames(t, map[string]string{parent: "parent", parent + "->0": "from new"}, r)
+}
+
+// Until NextKick is on disk, a crash that cuts the log short can make a parent kick the same jobs again under new names.
+// So the first full write must already have it, also for jobs whose Exec hasn't returned yet.
+func TestKickIDs_FirstFullWriteHasNextKick(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "run.json")
+	ws, r, err := NewJsonSerializer[MyOverallContext, MyJobContext](path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ws.Close() })
+	for _, id := range []string{"p", "q"} {
+		r.UpdateJob(Job[MyJobContext]{Id: id, State: TRIGGER_STATE_NEW}) // without NextKick, like a job from v0.0.18
+	}
+	execs := 0
+	var firstFullWrite []byte
+	execKicks(t, r, ws,
+		State[MyAppContext, MyOverallContext, MyJobContext]{
+			TriggerState: TRIGGER_STATE_NEW,
+			Concurrency:  1,
+			Exec: func(ctx context.Context, ac MyAppContext, oc MyOverallContext, jc MyJobContext) (MyJobContext, string, []KickRequest[MyJobContext], error) {
+				execs++
+				if execs == 2 { // saving the first job started the first full write
+					waitForFullWrite(ws)
+					firstFullWrite, _ = os.ReadFile(path)
+				}
+				return jc, STATE_DONE, nil, nil
+			},
+		},
+		terminalState(STATE_DONE))
+
+	var saved struct {
+		Jobs map[string]struct{ NextKick int }
+	}
+	require.NoError(t, json.Unmarshal(firstFullWrite, &saved))
+	require.Len(t, saved.Jobs, 2)
+	for id, job := range saved.Jobs {
+		require.Equal(t, 1, job.NextKick, id)
+	}
 }
