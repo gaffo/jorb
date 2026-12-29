@@ -20,9 +20,9 @@ type Run[OC any, JC any] struct {
 	m       sync.Mutex         // Mutex used for indexing operations
 	running bool               // True while a Processor is executing this run; guarded by m
 
-	// encoded holds the JSON of every job as of its last update, or from just before Exec started if it has had
-	// none since. The state file is written from it, without reading jobs that are running. It is nil for a run
-	// that didn't come from a [JsonSerializer]. Guarded by m.
+	// encoded holds the JSON of every job, made while no Exec was running it. A full write uses this, because Exec may
+	// be changing the job itself, and reading it then could crash or save half a change. It is nil if the run didn't
+	// come from a [JsonSerializer]. Guarded by m.
 	encoded map[string]json.RawMessage
 }
 
@@ -34,8 +34,8 @@ func (r *Run[OC, JC]) setRunning(running bool) {
 	r.running = running
 }
 
-// startRunning marks the run as executing. It first encodes the jobs, because once they run they can't be read
-// safely, and the ones added with AddJob have not been saved yet.
+// startRunning marks the run as executing. Before that it turns every job into JSON, which is not safe any more once an
+// Exec is running.
 func (r *Run[OC, JC]) startRunning() error {
 	r.m.Lock()
 	defer r.m.Unlock()
@@ -48,7 +48,7 @@ func (r *Run[OC, JC]) startRunning() error {
 	return nil
 }
 
-// encodeJobs encodes every job as it is now. The caller must hold m, and no job may be running.
+// encodeJobs turns every job into JSON as it is now. The caller must hold m, and no Exec may be running.
 func (r *Run[OC, JC]) encodeJobs() error {
 	encoded := make(map[string]json.RawMessage, len(r.Jobs))
 	for id, job := range r.Jobs {
@@ -106,8 +106,8 @@ func (r *Run[OC, JC]) UpdateJob(j Job[JC]) {
 	r.updateJobs([]Job[JC]{j})
 }
 
-// updateJobs does the same as UpdateJob for several jobs that belong together, such as a job and its kicks.
-// It also sets LastUpdate in the list itself, so the caller saves the same time that is in the run.
+// updateJobs does the same as UpdateJob for several jobs at once, such as a job and its kicks. It also sets LastUpdate
+// in the given list, because the caller saves the jobs from there.
 func (r *Run[OC, JC]) updateJobs(jobs []Job[JC]) {
 	r.m.Lock()
 	defer r.m.Unlock()

@@ -31,7 +31,7 @@ func job(id string, count int) string {
 	return fmt.Sprintf(`{"Id":%q,"C":{"Count":%d},"State":"s","StateErrors":{},"LastUpdate":"2024-01-01T00:00:%02dZ"}`, id, count, count)
 }
 
-// state is a state file with job "a" at the given count, a job that no log mentions, and any others.
+// state is a state.json with job "a" at the given count, a job "idle" that is in no log, and any others.
 func state(a int, others ...string) string {
 	jobs := `"a":` + job("a", a) + `,"idle":` + job("idle", 1)
 	for i, other := range others {
@@ -49,10 +49,10 @@ func lines(jobs ...string) string {
 	return log
 }
 
-// Each case puts files on disk as a stopped process could have left them, and opens the run. Every point at which a
-// start can stop is here, so a start that stops at any of them, however often, ends up with the same jobs.
+// Each case puts files on disk that a killed program could have left, and opens the run. The program can also be killed
+// while it starts, so what that leaves is here too.
 //
-// Later updates of a job have a lower count, so a case fails if the highest count wins instead of the last update.
+// The count of "a" goes down with each change, so a case fails if the highest count wins and not the last change.
 func TestNewJsonSerializer_StartsFromLeftoverFiles(t *testing.T) {
 	t.Parallel()
 	a9, a8, a7, a6 := job("a", 9), job("a", 8), job("a", 7), job("a", 6)
@@ -66,7 +66,7 @@ func TestNewJsonSerializer_StartsFromLeftoverFiles(t *testing.T) {
 		after   []string // the files that are left
 		wantErr string   // if set, opening fails with this
 	}{
-		// What a running process leaves.
+		// The program was killed while jobs were running.
 		{"nothing", files{}, counts{}, nil, ""},
 		{"no logs", files{stateFile: state(9)}, counts{"a": 9, "idle": 1}, only, ""},
 		{"current log", files{stateFile: state(9), currentLog: lines(a8, a7)}, counts{"a": 7, "idle": 1}, only, ""},
@@ -80,30 +80,30 @@ func TestNewJsonSerializer_StartsFromLeftoverFiles(t *testing.T) {
 		{"kick and parent in the current log", files{stateFile: state(9), currentLog: lines(kick1, a8)}, counts{"a": 8, "a->0": 1, "idle": 1}, only, ""},
 		{"kick goes on in the current log", files{stateFile: state(9), oldLog: lines(kick2, a8), currentLog: lines(kick1)}, counts{"a": 8, "a->0": 1, "idle": 1}, only, ""},
 
-		// What a start leaves when it stops. It started from "both logs" above.
-		{"stopped before writing the .tmp file", files{stateFile: state(9), tmpFile: "", oldLog: lines(a8), currentLog: lines(a7)}, counts{"a": 7, "idle": 1}, only, ""},
-		{"stopped halfway through the .tmp file", files{stateFile: state(9), tmpFile: state(7)[:100], oldLog: lines(a8), currentLog: lines(a7)}, counts{"a": 7, "idle": 1}, only, ""},
-		{"stopped before the rename", files{stateFile: state(9), tmpFile: state(7), oldLog: lines(a8), currentLog: lines(a7)}, counts{"a": 7, "idle": 1}, only, ""},
-		{"stopped after the rename", files{stateFile: state(7), oldLog: lines(a8), currentLog: lines(a7)}, counts{"a": 7, "idle": 1}, only, ""},
-		{"stopped after deleting the old log", files{stateFile: state(7), currentLog: lines(a7)}, counts{"a": 7, "idle": 1}, only, ""},
-		{"stopped after deleting the current log", files{stateFile: state(7)}, counts{"a": 7, "idle": 1}, only, ""},
-		{"only had an old log, stopped after the rename", files{stateFile: state(7), oldLog: lines(a8, a7)}, counts{"a": 7, "idle": 1}, only, ""},
-		{"kicks, stopped after the rename", files{stateFile: state(8, kick1), oldLog: lines(kick2, a8), currentLog: lines(kick1)}, counts{"a": 8, "a->0": 1, "idle": 1}, only, ""},
+		// The program was killed while it started. Before that, the files were as in "both logs" above.
+		{"killed before writing the .tmp file", files{stateFile: state(9), tmpFile: "", oldLog: lines(a8), currentLog: lines(a7)}, counts{"a": 7, "idle": 1}, only, ""},
+		{"killed halfway through the .tmp file", files{stateFile: state(9), tmpFile: state(7)[:100], oldLog: lines(a8), currentLog: lines(a7)}, counts{"a": 7, "idle": 1}, only, ""},
+		{"killed before the rename", files{stateFile: state(9), tmpFile: state(7), oldLog: lines(a8), currentLog: lines(a7)}, counts{"a": 7, "idle": 1}, only, ""},
+		{"killed after the rename", files{stateFile: state(7), oldLog: lines(a8), currentLog: lines(a7)}, counts{"a": 7, "idle": 1}, only, ""},
+		{"killed after deleting the old log", files{stateFile: state(7), currentLog: lines(a7)}, counts{"a": 7, "idle": 1}, only, ""},
+		{"killed after deleting the current log", files{stateFile: state(7)}, counts{"a": 7, "idle": 1}, only, ""},
+		{"only had an old log, killed after the rename", files{stateFile: state(7), oldLog: lines(a8, a7)}, counts{"a": 7, "idle": 1}, only, ""},
+		{"kicks, killed after the rename", files{stateFile: state(8, kick1), oldLog: lines(kick2, a8), currentLog: lines(kick1)}, counts{"a": 8, "a->0": 1, "idle": 1}, only, ""},
 
-		// A .tmp file is never read.
+		// A .tmp file may be cut off, so it must not be read, even if it looks complete.
 		{"no logs, complete .tmp file", files{stateFile: state(9), tmpFile: state(1)}, counts{"a": 9, "idle": 1}, []string{stateFile, tmpFile}, ""},
 		{".tmp file longer than the new one", files{stateFile: state(9), tmpFile: strings.Repeat("x", 10_000), currentLog: lines(a8)}, counts{"a": 8, "idle": 1}, only, ""},
 
-		// Without a state file the run starts again.
-		{"no state file, both logs", files{oldLog: lines(a8), currentLog: lines(a7)}, counts{}, nil, ""},
-		{"no state file, stopped after deleting the old log", files{currentLog: lines(a7)}, counts{}, nil, ""},
-		{"no state file, unfinished full write", files{tmpFile: `{"Na`, oldLog: lines(a8)}, counts{}, []string{tmpFile}, ""},
-		{"no state file, complete .tmp file", files{tmpFile: state(9)}, counts{}, []string{tmpFile}, ""},
+		// Without state.json, the logs are missing the jobs that were still waiting, so the run must start again.
+		{"no state.json, both logs", files{oldLog: lines(a8), currentLog: lines(a7)}, counts{}, nil, ""},
+		{"no state.json, killed after deleting the old log", files{currentLog: lines(a7)}, counts{}, nil, ""},
+		{"no state.json, unfinished full write", files{tmpFile: `{"Na`, oldLog: lines(a8)}, counts{}, []string{tmpFile}, ""},
+		{"no state.json, complete .tmp file", files{tmpFile: state(9)}, counts{}, []string{tmpFile}, ""},
 
 		// v0.0.18 could leave several old logs.
 		{"several old logs", files{stateFile: state(9), oldLog: lines(a8), oldLog2: lines(a7), oldLog10: lines(a6)}, counts{"a": 6, "idle": 1}, only, ""},
 		{"several old logs and a current log", files{stateFile: state(9), oldLog2: lines(a8), oldLog10: lines(a7), currentLog: lines(a6)}, counts{"a": 6, "idle": 1}, only, ""},
-		{"several old logs, stopped after deleting one", files{stateFile: state(6), oldLog10: lines(a7), currentLog: lines(a6)}, counts{"a": 6, "idle": 1}, only, ""},
+		{"several old logs, killed after deleting one", files{stateFile: state(6), oldLog10: lines(a7), currentLog: lines(a6)}, counts{"a": 6, "idle": 1}, only, ""},
 
 		// Files that can't be read. Nothing may change, so that someone can repair them.
 		{"cut-off last line in the current log", files{stateFile: state(9), currentLog: lines(a8) + `{"v":1,"op":"jo`}, nil, []string{currentLog, stateFile}, currentLog + ": line 2"},
@@ -114,8 +114,8 @@ func TestNewJsonSerializer_StartsFromLeftoverFiles(t *testing.T) {
 		{"unknown version", files{stateFile: state(9), currentLog: `{"v":2,"op":"job","job":` + a8 + `}`}, nil, []string{currentLog, stateFile}, currentLog + ": line 1: unsupported log line version 2"},
 		{"missing version", files{stateFile: state(9), currentLog: `{"op":"job","job":` + a8 + `}`}, nil, []string{currentLog, stateFile}, currentLog + ": line 1: unsupported log line version 0"},
 		{"unknown op", files{stateFile: state(9), currentLog: `{"v":1,"op":"delete","job":` + a8 + `}`}, nil, []string{currentLog, stateFile}, currentLog + `: line 1: unknown op "delete"`},
-		{"empty state file", files{stateFile: "", currentLog: lines(a8)}, nil, []string{currentLog, stateFile}, stateFile},
-		{"cut-off state file", files{stateFile: state(9)[:100], currentLog: lines(a8)}, nil, []string{currentLog, stateFile}, stateFile},
+		{"empty state.json", files{stateFile: "", currentLog: lines(a8)}, nil, []string{currentLog, stateFile}, stateFile},
+		{"cut-off state.json", files{stateFile: state(9)[:100], currentLog: lines(a8)}, nil, []string{currentLog, stateFile}, stateFile},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -138,15 +138,15 @@ func TestNewJsonSerializer_StartsFromLeftoverFiles(t *testing.T) {
 	}
 }
 
-// Stops a start after each of its steps, and the next start too, and then starts once more. It must always get the same
-// run.
-func TestNewJsonSerializer_SameRunWhereverStartsStop(t *testing.T) {
+// A start changes files one after the other, and the program can be killed between any two of them. This stops a start
+// after each of its changes, does the same to the next start, and then opens the run. It must always be the same.
+func TestNewJsonSerializer_SameRunIfStartsAreKilled(t *testing.T) {
 	t.Parallel()
 	before := files{stateFile: state(9), oldLog: lines(job("a", 8)), currentLog: lines(job("a", 7))}
 	stopAfter := []struct {
-		step  string
-		left  []string // the files that are left
-		saved string   // the Count of "a" in the state file
+		change string
+		left   []string // the files that are left
+		saved  string   // the Count of "a" in state.json
 	}{
 		{"nothing", []string{currentLog, oldLog, stateFile}, `"Count":9`},
 		{"writing the .tmp file", []string{currentLog, oldLog, stateFile, tmpFile}, `"Count":9`},
@@ -154,22 +154,23 @@ func TestNewJsonSerializer_SameRunWhereverStartsStop(t *testing.T) {
 		{"deleting the old log", []string{currentLog, stateFile}, `"Count":7`},
 		{"deleting the current log", []string{stateFile}, `"Count":7`},
 	}
-	start := func(dir string, steps int) (total int) {
+	// start makes only the first n changes. It returns how many there are.
+	start := func(dir string, n int) int {
 		w := newSerializerFor[MyOverallContext, MyJobContext](filepath.Join(dir, stateFile))
-		all, err := w.loadRun()
+		changes, err := w.loadRun()
 		require.NoError(t, err)
-		require.NoError(t, runSteps(all[:min(steps, len(all))]))
-		return len(all)
+		require.NoError(t, makeChanges(changes[:min(n, len(changes))]))
+		return len(changes)
 	}
 	for first, want := range stopAfter {
 		for second := range stopAfter {
 			dir := t.TempDir()
 			putFiles(t, dir, before)
-			require.Equal(t, len(stopAfter)-1, start(dir, first), "every step must be listed above")
-			require.Equal(t, want.left, dirNames(t, dir), "after %s", want.step)
+			require.Equal(t, len(stopAfter)-1, start(dir, first), "every change must be listed above")
+			require.Equal(t, want.left, dirNames(t, dir), "after %s", want.change)
 			data, err := os.ReadFile(filepath.Join(dir, stateFile))
 			require.NoError(t, err)
-			require.Contains(t, string(data), want.saved, "after %s", want.step)
+			require.Contains(t, string(data), want.saved, "after %s", want.change)
 
 			start(dir, second)
 			run, err := openRun(dir)
@@ -180,8 +181,8 @@ func TestNewJsonSerializer_SameRunWhereverStartsStop(t *testing.T) {
 	}
 }
 
-// A start that can't finish must return an error that names the file and change nothing, so that it works once the
-// cause is gone.
+// If a start can't write, rename or delete a file, it must return an error that names the file, and must not lose
+// anything. Once the problem is fixed, the run must open with all its jobs.
 func TestNewJsonSerializer_FailsThenStartsOnceFixed(t *testing.T) {
 	t.Parallel()
 	a8, a7 := job("a", 8), job("a", 7)
@@ -196,7 +197,7 @@ func TestNewJsonSerializer_FailsThenStartsOnceFixed(t *testing.T) {
 		{"can't create the .tmp file", files{stateFile: state(9), oldLog: lines(a8), currentLog: lines(a7)}, true, tmpFile, counts{"a": 7, "idle": 1}},
 		// The .tmp file is there already, so it can be written.
 		{"can't rename the .tmp file", files{stateFile: state(9), tmpFile: "", oldLog: lines(a8), currentLog: lines(a7)}, true, "rename", counts{"a": 7, "idle": 1}},
-		// With a state file, a folder in which logs can't be deleted stops the rename before that.
+		// There is no state.json here. With one, a read-only folder would already make the rename fail.
 		{"can't delete the old log", files{oldLog: lines(a8), currentLog: lines(a7)}, true, oldLog, counts{}},
 		{"can't delete the current log", files{currentLog: lines(a7)}, true, currentLog, counts{}},
 	} {
@@ -252,7 +253,7 @@ func requireUnchanged(t *testing.T, dir string, want files) {
 	}
 }
 
-// requireJobs checks that the run has exactly these jobs, each with the LastUpdate it was saved with.
+// requireJobs checks that the run has exactly these jobs, and that each LastUpdate is still the one from the file.
 func requireJobs(t *testing.T, want counts, run *Run[MyOverallContext, MyJobContext]) {
 	t.Helper()
 	got := counts{}
@@ -264,8 +265,8 @@ func requireJobs(t *testing.T, want counts, run *Run[MyOverallContext, MyJobCont
 	require.Equal(t, want, got)
 }
 
-// After a recovery everything must go on as usual, including the next crash and the next recovery.
-func TestNewJsonSerializer_RunGoesOnAfterRecovery(t *testing.T) {
+// A program can be killed again after it went on from a crash. This does that five times, each time in a full write.
+func TestNewJsonSerializer_SurvivesRepeatedCrashes(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	want := counts{}
@@ -287,7 +288,7 @@ func TestNewJsonSerializer_RunGoesOnAfterRecovery(t *testing.T) {
 		update("a") // also does a full write
 		update(fmt.Sprint("new in round ", round))
 
-		// Stop in the middle of a full write, with updates in the old log and in the current one.
+		// Start a full write but don't finish it, so that there are changes in both logs.
 		ws.fullWriteMu.Lock()
 		logOnly := func(id string) {
 			want[id]++

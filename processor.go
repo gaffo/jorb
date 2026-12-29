@@ -217,7 +217,7 @@ func (s stateStorage[AC, OC, JC]) runNextWaitingJob(state string) {
 
 	waiting := s.stateWaitingJobsMap[state]
 	job := waiting[0]
-	waiting[0] = Job[JC]{} // free the job's memory; waiting[1:] alone would keep it
+	waiting[0] = Job[JC]{} // waiting[1:] still has this job in its array, so without this its memory is never freed
 	s.stateWaitingJobsMap[state] = waiting[1:]
 	s.stateStatusMap[job.State].Waiting -= 1
 
@@ -373,9 +373,9 @@ func (p *Processor[AC, OC, JC]) process(ctx context.Context, r *Run[OC, JC], wg 
 	}
 }
 
-// handleReturn processes one finished Exec call. It stores the job's new state along with any jobs it kicked,
-// saves them, starts the next job waiting on the state that just freed up, and queues the saved jobs for their
-// next states. It reports whether the status counts changed.
+// handleReturn is called with the result of each Exec. It stores and saves the job and the jobs it kicked. Then it
+// gives the worker that is free now the next job waiting for that state, and passes the saved jobs on to their next
+// states. It reports whether the status counts changed.
 //
 // A job and its kicks must be stored and saved together. A job that is saved as done never runs again, so
 // if it were saved without its kicks, nothing would ever create them.
@@ -398,8 +398,8 @@ func (p *Processor[AC, OC, JC]) handleReturn(r *Run[OC, JC], completedJob Return
 	updated := append(kicked, completedJob.Job)
 
 	r.updateJobs(updated)
-	// Save before starting any other job. JobUpdate reads these jobs, and a job that is started here may share data
-	// with them. Also, no step may start from an update that a crash could undo.
+	// Save before any other Exec starts. That Exec may change data it shares with these jobs while they are being
+	// saved. And if it is the next Exec of one of them, a crash before the save would lose what it started from.
 	if err := p.serializer.JobUpdate(updated...); err != nil {
 		log.Fatalf("Error serializing, aborting now to not lose work: %v", err)
 	}

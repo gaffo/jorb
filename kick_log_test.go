@@ -72,7 +72,7 @@ func TestProcessor_PersistsParentAndKicksTogether(t *testing.T) {
 	}
 }
 
-// A full write takes the encoded jobs at any moment. They must never have a finished job without its kicks.
+// A full write can start at any moment. If the run had a done job without its kicks then, a crash would lose the kicks.
 func TestProcessor_SnapshotNeverShowsDoneParentWithoutKicks(t *testing.T) {
 	t.Parallel()
 

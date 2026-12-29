@@ -19,8 +19,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// gatedOC blocks while being marshaled whenever a gate is set. Only a full write marshals the overall context,
-// so this freezes one midway.
+// gatedOC lets a test hold a full write halfway. A full write turns Overall into JSON, and when a gate is set, that
+// closes entered and then waits for release.
 type gatedOC struct{ gate *atomic.Pointer[gate] }
 
 type gate struct{ entered, release chan struct{} }
@@ -46,7 +46,7 @@ func dirNames(t *testing.T, dir string) []string {
 	return names
 }
 
-// copyDir captures what a crash at this moment would leave behind.
+// copyDir copies the files in dir to a new folder: what would be on disk if the program were killed now.
 func copyDir(t *testing.T, dir string) string {
 	t.Helper()
 	out := t.TempDir()
@@ -71,7 +71,7 @@ func checkpointJobs(t *testing.T, path string) int {
 	return len(r.Jobs)
 }
 
-// waitForFullWrite returns once no full write is running.
+// waitForFullWrite waits until no full write is running.
 func waitForFullWrite[OC, JC any](ws *JsonSerializer[OC, JC]) {
 	ws.fullWriteMu.Lock()
 	defer ws.fullWriteMu.Unlock()
@@ -174,7 +174,7 @@ func TestJsonSerializer_UpdatesContinueDuringFullWriteAndSurviveCrash(t *testing
 	g := &gate{entered: make(chan struct{}), release: make(chan struct{})}
 	gates.Store(g)
 	update(2)
-	<-g.entered // the running full write has a snapshot with Count 2
+	<-g.entered // a full write is running now, with Count 2
 
 	done := make(chan struct{})
 	go func() {
@@ -197,7 +197,7 @@ func TestJsonSerializer_UpdatesContinueDuringFullWriteAndSurviveCrash(t *testing
 	require.Contains(t, run2.Jobs, "idle")
 	require.NoError(t, ws2.Close())
 
-	// The next update after the full write finishes starts another one, with everything so far.
+	// The first JobUpdate after that full write must start another one, with every change so far.
 	close(g.release)
 	waitForFullWrite(ws)
 	update(51)
@@ -231,7 +231,7 @@ func TestJsonSerializer_FailedFullWriteStopsSaving(t *testing.T) {
 			require.NoError(t, ws.JobUpdate(run.Jobs["a"]), "this update is in the log")
 			waitForFullWrite(ws)
 
-			// It stays failed even when writing would work again.
+			// Saving must stay stopped, even though a full write would work again now.
 			require.NoError(t, os.Remove(cp+".tmp"))
 			before := copyDir(t, dir)
 			run.UpdateJob(walJob("a", 3))
@@ -255,8 +255,8 @@ func TestJsonSerializer_FailedFullWriteStopsSaving(t *testing.T) {
 	}
 }
 
-// The old log must outlive the full write that replaces it: until the new state file is in place, the log is
-// the only copy of its updates.
+// Until the new state.json is in place, only the old log has the latest changes. If it were deleted before that and the
+// program crashed, they would be lost.
 func TestJsonSerializer_OldLogIsKeptUntilStateFileIsReplaced(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -269,7 +269,7 @@ func TestJsonSerializer_OldLogIsKeptUntilStateFileIsReplaced(t *testing.T) {
 	saved, err := os.ReadFile(cp)
 	require.NoError(t, err)
 
-	// A folder in place of the state file lets the .tmp file be written but makes the rename fail.
+	// With a folder in the place of state.json, the .tmp file can be written but not renamed.
 	require.NoError(t, os.Remove(cp))
 	require.NoError(t, os.Mkdir(cp, 0700))
 	run.UpdateJob(walJob("a", 2))
@@ -279,7 +279,7 @@ func TestJsonSerializer_OldLogIsKeptUntilStateFileIsReplaced(t *testing.T) {
 	require.Error(t, ws.Close())
 	require.Len(t, oldLogs(t, dir), 1)
 
-	// With the previous state file back, the update comes from the log.
+	// Once the previous state.json is back, the start gets the change from the old log.
 	require.NoError(t, os.Remove(cp))
 	require.NoError(t, os.WriteFile(cp, saved, 0600))
 	_, run2, err := NewJsonSerializer[MyOverallContext, MyJobContext](cp)
@@ -295,8 +295,8 @@ func (h halfWriter) Write(data []byte) (int, error) {
 	return n, errors.Join(errors.New("disk full"), err)
 }
 
-// A log write that fails partway must stop saving and leave the files alone. The next start must say which line is
-// cut off, and deleting that line must bring back everything saved before it.
+// A disk that fills up can leave half a line in the log. Nothing may be saved after it, and the next start must return
+// an error that names the line. Once someone deletes that line, the run must have everything saved before it.
 func TestJsonSerializer_FailedLogWriteStopsSaving(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -309,7 +309,7 @@ func TestJsonSerializer_FailedLogWriteStopsSaving(t *testing.T) {
 	}
 	require.NoError(t, update(1))
 	waitForFullWrite(ws)
-	ws.fullWriteMu.Lock() // no full write can start, so the next updates stay in the log
+	ws.fullWriteMu.Lock() // no full write can start, so the next changes stay in this log
 	require.NoError(t, update(2))
 	whole, err := os.ReadFile(log)
 	require.NoError(t, err)
@@ -318,7 +318,7 @@ func TestJsonSerializer_FailedLogWriteStopsSaving(t *testing.T) {
 	ws.currentLog = halfWriter{file}
 	require.ErrorContains(t, update(3), "write to log: disk full")
 	before := copyDir(t, dir)
-	ws.currentLog = file // saving stays stopped, even though writing would work again
+	ws.currentLog = file // writing would work again now, but saving must stay stopped
 	require.ErrorContains(t, update(4), "write to log: disk full")
 	ws.fullWriteMu.Unlock()
 	require.ErrorContains(t, ws.Close(), "write to log: disk full")
@@ -343,7 +343,8 @@ func TestJsonSerializer_WritesFailAfterClose(t *testing.T) {
 	require.ErrorIs(t, ws.JobUpdate(run.Jobs["a"]), errSerializerClosed)
 }
 
-// A signal handler and a deferred Close can both call Close. Neither may return before the run is saved.
+// A signal handler and a deferred call can both call Close. If one of them returned before the run is saved, the program
+// could exit too early.
 func TestJsonSerializer_SecondCloseWaitsForTheFirst(t *testing.T) {
 	t.Parallel()
 	for _, fail := range []bool{false, true} {
@@ -382,7 +383,8 @@ func TestJsonSerializer_SecondCloseWaitsForTheFirst(t *testing.T) {
 	}
 }
 
-// v0.0.18 looked for old logs with filepath.Glob, which missed them when the path had characters like [ in it.
+// The path of a run can have characters like [ in it. filepath.Glob gives those a special meaning, so it would not find
+// the old log, and the changes in it would be lost.
 func TestJsonSerializer_FindsOldLogWhenPathHasPatternCharacters(t *testing.T) {
 	t.Parallel()
 	for _, name := range []string{"run[1].json", "run[1]*?/state.json"} {
@@ -427,7 +429,7 @@ func TestJsonSerializer_CreatesMissingFolders(t *testing.T) {
 	require.Equal(t, 1, checkpointJobs(t, cp))
 }
 
-// slowLog is a Serializer whose writes take a while, recording which updates have been saved.
+// slowLog takes a while to save a job, and records which ones it has saved.
 type slowLog struct {
 	NilSerializer[MyOverallContext, MyJobContext]
 	saved sync.Map
@@ -441,7 +443,7 @@ func (s *slowLog) JobUpdate(jobs ...Job[MyJobContext]) error {
 	return nil
 }
 
-func TestProcessor_LogsUpdateBeforeNextStepStarts(t *testing.T) {
+func TestProcessor_SavesJobBeforeItsNextExec(t *testing.T) {
 	t.Parallel()
 	log := &slowLog{}
 	var early atomic.Int32
@@ -468,12 +470,12 @@ func TestProcessor_LogsUpdateBeforeNextStepStarts(t *testing.T) {
 	p, err := NewProcessor(MyAppContext{}, states, log, &NilStatusListener{})
 	require.NoError(t, err)
 	require.NoError(t, p.Exec(context.Background(), run))
-	require.Zero(t, early.Load(), "steps started before the update that led to them was saved")
+	require.Zero(t, early.Load(), "an Exec started before the job was saved")
 }
 
 type mapJC struct{ M map[string]int }
 
-// Run with -race: Exec changes a map in its job context while full writes read the run.
+// Exec may change a map in its job while a full write runs. If the full write read that map, Go would end the program.
 func TestProcessor_ExecMayChangeMapsInPlace(t *testing.T) {
 	t.Parallel()
 	ws, run, err := NewJsonSerializer[MyOverallContext, mapJC](filepath.Join(t.TempDir(), "state.json"))
@@ -502,7 +504,7 @@ func TestProcessor_ExecMayChangeMapsInPlace(t *testing.T) {
 	}
 }
 
-// ownJSON writes its own JSON, from an exported map.
+// ownJSON has its own MarshalJSON, which reads a map.
 type ownJSON struct{ M map[string]string }
 
 func (o ownJSON) MarshalJSON() ([]byte, error) { return json.Marshal(map[string]any{"M": o.M}) }
@@ -516,8 +518,8 @@ type dirtyJC struct {
 	Big    *big.Int // keeps its data in unexported fields
 }
 
-// A full write that happens while Exec is halfway through changing a job must save the job as it was before
-// that Exec started, and must save the changes once it has finished.
+// If a full write saved a job while Exec is halfway through changing it, a crash would leave a job that is half old and
+// half new. It must save the job as it was before that Exec started, and the changes only after Exec returned.
 func TestProcessor_FullWriteHasNoDirtyReads(t *testing.T) {
 	t.Parallel()
 	cp := filepath.Join(t.TempDir(), "state.json")
@@ -571,7 +573,7 @@ func TestProcessor_FullWriteHasNoDirtyReads(t *testing.T) {
 	assert.Equal(t, value("finished"), after.C)
 }
 
-// lockedMap guards its map with its own lock, also while it is written to JSON.
+// lockedMap has its own lock, which it also takes in MarshalJSON.
 type lockedMap struct {
 	mu sync.Mutex
 	m  map[string]int
@@ -586,12 +588,12 @@ func (l *lockedMap) MarshalJSON() ([]byte, error) {
 func (l *lockedMap) UnmarshalJSON(data []byte) error { return json.Unmarshal(data, &l.m) }
 
 type countsJC struct {
-	Step   int
+	Execs  int
 	Counts *struct{ Map lockedMap } // the lock is inside a plain struct behind a pointer
 }
 
-// runCounts runs jobs that each add 1 to every count in each of their steps.
-func runCounts[OC any](t *testing.T, s Serializer[OC, countsJC], run *Run[OC, countsJC], steps int) {
+// runCounts calls Exec the given number of times for each job. Each time, it adds 1 to all 100 counts.
+func runCounts[OC any](t *testing.T, s Serializer[OC, countsJC], run *Run[OC, countsJC], times int) {
 	t.Helper()
 	p, err := NewProcessor(MyAppContext{}, []State[MyAppContext, OC, countsJC]{
 		{TriggerState: "work", Concurrency: 8, Exec: func(_ context.Context, _ MyAppContext, _ OC, jc countsJC) (countsJC, string, []KickRequest[countsJC], error) {
@@ -600,7 +602,7 @@ func runCounts[OC any](t *testing.T, s Serializer[OC, countsJC], run *Run[OC, co
 				jc.Counts.Map.m[fmt.Sprint(i)]++
 				jc.Counts.Map.mu.Unlock()
 			}
-			if jc.Step++; jc.Step == steps {
+			if jc.Execs++; jc.Execs == times {
 				return jc, "done", nil, nil
 			}
 			return jc, "work", nil, nil
@@ -617,17 +619,17 @@ func newCountsJC() countsJC {
 	return jc
 }
 
-// A type that locks itself must keep working while full writes run, whether each job has its own or all jobs
-// share one. A shared one must be saved for every job as it was at the end.
+// Jobs that share data must be able to protect it with a lock. That must work while full writes run, and every job must
+// be saved with the final counts, whether they share them or not.
 func TestProcessor_SavesTypesThatLockThemselves(t *testing.T) {
 	t.Parallel()
-	const jobs, steps = 50, 20
+	const jobs, execs = 50, 20
 	for _, shared := range []bool{false, true} {
 		t.Run(fmt.Sprint("shared=", shared), func(t *testing.T) {
 			cp := filepath.Join(t.TempDir(), "state.json")
 			ws, run, err := NewJsonSerializer[MyOverallContext, countsJC](cp)
 			require.NoError(t, err)
-			jc, want := newCountsJC(), steps
+			jc, want := newCountsJC(), execs
 			for i := 0; i < jobs; i++ {
 				if !shared {
 					jc = newCountsJC()
@@ -635,9 +637,9 @@ func TestProcessor_SavesTypesThatLockThemselves(t *testing.T) {
 				run.AddJobWithState(jc, "work")
 			}
 			if shared {
-				want = jobs * steps
+				want = jobs * execs
 			}
-			runCounts[MyOverallContext](t, ws, run, steps)
+			runCounts[MyOverallContext](t, ws, run, execs)
 			require.NoError(t, ws.Close())
 
 			_, saved, err := NewJsonSerializer[MyOverallContext, countsJC](cp)
@@ -650,7 +652,7 @@ func TestProcessor_SavesTypesThatLockThemselves(t *testing.T) {
 	}
 }
 
-// Without a JsonSerializer nothing may read or keep the jobs' data.
+// Turning jobs into JSON takes time and memory, and fails for some types. A run that isn't saved must not do it.
 func TestProcessor_NilSerializerDoesNotEncodeJobs(t *testing.T) {
 	t.Parallel()
 	run := NewRun[MyOverallContext, countsJC]("nil", MyOverallContext{})
@@ -670,7 +672,7 @@ func TestProcessor_ExecFailsWhenJobCannotBeEncoded(t *testing.T) {
 	run.AddJobWithState(func() {}, "work")
 	states := []State[MyAppContext, MyOverallContext, any]{
 		{TriggerState: "work", Concurrency: 1, Exec: func(_ context.Context, _ MyAppContext, _ MyOverallContext, jc any) (any, string, []KickRequest[any], error) {
-			t.Error("a step ran that can't be saved")
+			t.Error("Exec ran for a job that can't be saved")
 			return nil, "done", nil, nil
 		}},
 		{TriggerState: "done", Terminal: true},
@@ -687,8 +689,8 @@ type sharingJC struct {
 	Hidden *int `json:"-"`
 }
 
-// Kicks that share data with their parent and with each other, one of them running at a time, must get and save
-// that data as it is.
+// A parent and its kicks can share data without a lock if only one Exec runs at a time. Saving one of them must not read
+// that data while the Exec of another one changes it.
 func TestProcessor_KicksMaySharePartsOfTheirContext(t *testing.T) {
 	t.Parallel()
 	cp := filepath.Join(t.TempDir(), "state.json")

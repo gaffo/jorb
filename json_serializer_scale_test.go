@@ -18,18 +18,18 @@ import (
 )
 
 type scaleJC struct {
-	Steps int
+	Execs int
 	Tags  map[string]int
 	Pad   string
 }
 
-// stepStates runs each job through "work" until it has done the given number of steps.
-func stepStates(steps int) []State[MyAppContext, MyOverallContext, scaleJC] {
+// repeatStates calls Exec for each job until it has run the given number of times, and then moves the job to "done".
+func repeatStates(times int) []State[MyAppContext, MyOverallContext, scaleJC] {
 	return []State[MyAppContext, MyOverallContext, scaleJC]{
 		{TriggerState: "work", Concurrency: 16, Exec: func(_ context.Context, _ MyAppContext, _ MyOverallContext, jc scaleJC) (scaleJC, string, []KickRequest[scaleJC], error) {
-			jc.Steps++
-			jc.Tags["steps"]++
-			if jc.Steps >= steps {
+			jc.Execs++
+			jc.Tags["execs"]++
+			if jc.Execs >= times {
 				return jc, "done", nil, nil
 			}
 			return jc, "work", nil, nil
@@ -50,10 +50,11 @@ func seedScaleJobs[OC any](run *Run[OC, scaleJC], jobs int) {
 
 const failingSaveEnv = "JORB_FAILING_SAVE_DIR"
 
-// The processor must stop the program when saving fails, and leave every update saved before that on disk. It does
-// that with log.Fatalf, which ends the process, so it runs in a child process.
+// If the processor went on after saving failed, everything it did from then on would be lost. It must end the program
+// instead, and what was saved before must still be on disk. It ends the program with log.Fatalf, so this test runs it in
+// a child process.
 func TestProcessor_StopsWhenFullWriteFails(t *testing.T) {
-	const jobs, steps = 100, 200
+	const jobs, execs = 100, 200
 	if dir := os.Getenv(failingSaveEnv); dir != "" {
 		path := filepath.Join(dir, "state.json")
 		ws, run, err := NewJsonSerializer[MyOverallContext, scaleJC](path)
@@ -61,7 +62,7 @@ func TestProcessor_StopsWhenFullWriteFails(t *testing.T) {
 		seedScaleJobs(run, jobs)
 		require.NoError(t, fullWrite(ws))
 		require.NoError(t, os.Mkdir(path+".tmp", 0700)) // makes every later full write fail
-		p, err := NewProcessor(MyAppContext{}, stepStates(steps), ws, &NilStatusListener{})
+		p, err := NewProcessor(MyAppContext{}, repeatStates(execs), ws, &NilStatusListener{})
 		require.NoError(t, err)
 		_ = p.Exec(context.Background(), run)
 		fmt.Println("the processor went on")
@@ -81,65 +82,64 @@ func TestProcessor_StopsWhenFullWriteFails(t *testing.T) {
 	require.Len(t, run.Jobs, jobs)
 	saved := 0
 	for _, j := range run.Jobs {
-		saved += j.C.Steps
+		saved += j.C.Execs
 	}
-	require.NotZero(t, saved, "the updates before the failure must be in the log")
+	require.NotZero(t, saved, "what was saved before the failure must be in the log")
 }
 
-// Queueing must cost the same however many jobs are already waiting. Copying the waiting list for each new job
-// makes a 50,000-job run take minutes. This counts memory allocations instead of time, so a busy machine can't
-// change the result.
+// If the list of waiting jobs were copied for each new job, a run with 50,000 jobs would take minutes. This counts
+// memory allocations and not time, so that a busy machine can't make it fail.
 func TestProcessor_QueueingDoesNotCopyWaitingJobs(t *testing.T) {
-	p, err := NewProcessor(MyAppContext{}, stepStates(1), &NilSerializer[MyOverallContext, scaleJC]{}, &NilStatusListener{})
+	p, err := NewProcessor(MyAppContext{}, repeatStates(1), &NilSerializer[MyOverallContext, scaleJC]{}, &NilStatusListener{})
 	require.NoError(t, err)
 	p.init()
 	n := 0
 	allocs := testing.AllocsPerRun(50_000, func() {
-		p.stateStorage.queueJob(Job[scaleJC]{State: "work", C: scaleJC{Steps: n}})
+		p.stateStorage.queueJob(Job[scaleJC]{State: "work", C: scaleJC{Execs: n}})
 		n++
 	})
 	require.Zero(t, allocs, "average allocations per queued job")
 	for i, j := range p.stateStorage.stateWaitingJobsMap["work"] {
-		require.Equal(t, i, j.C.Steps, "jobs must wait in the order they were queued")
+		require.Equal(t, i, j.C.Execs, "jobs must wait in the order they were queued")
 	}
 }
 
-// Runs many jobs through the real processor, then checks that what is on disk matches. The time is only logged,
-// because it depends on how busy the machine is.
+// Runs 10,000 jobs and checks that all of them are on disk as they ended, before and after Close. The time is only
+// logged, because it depends on how busy the machine is.
 func TestProcessor_LargeRunReloads(t *testing.T) {
-	const jobs, steps = 10_000, 5
-	// jorb logs every step, and the workers would spend most of the time waiting for each other to log.
+	const jobs, execs = 10_000, 5
+	// jorb writes several slog lines for every Exec, and the workers would mostly wait for each other to write them.
 	defer slog.SetLogLoggerLevel(slog.SetLogLoggerLevel(slog.LevelError))
 	dir := t.TempDir()
 	path := filepath.Join(dir, "state.json")
 	ws, run, err := NewJsonSerializer[MyOverallContext, scaleJC](path)
 	require.NoError(t, err)
 	seedScaleJobs(run, jobs)
-	p, err := NewProcessor(MyAppContext{}, stepStates(steps), ws, &NilStatusListener{})
+	p, err := NewProcessor(MyAppContext{}, repeatStates(execs), ws, &NilStatusListener{})
 	require.NoError(t, err)
 	start := time.Now()
 	require.NoError(t, p.Exec(context.Background(), run))
 	elapsed := time.Since(start)
-	t.Logf("%d jobs, %d updates in %v (%.0f/s)", jobs, jobs*steps, elapsed, float64(jobs*steps)/elapsed.Seconds())
+	t.Logf("%d jobs, %d updates in %v (%.0f/s)", jobs, jobs*execs, elapsed, float64(jobs*execs)/elapsed.Seconds())
 
 	check := func(name, path string) {
 		re, got, err := NewJsonSerializer[MyOverallContext, scaleJC](path)
 		require.NoError(t, err, name)
 		require.Len(t, got.Jobs, jobs, name)
 		for id, j := range got.Jobs {
-			if j.State != "done" || j.C.Steps != steps {
-				t.Fatalf("%s: job %s is %q after %d steps", name, id, j.State, j.C.Steps)
+			if j.State != "done" || j.C.Execs != execs {
+				t.Fatalf("%s: job %s is %q after %d Execs", name, id, j.State, j.C.Execs)
 			}
 		}
 		require.NoError(t, re.Close())
 	}
-	waitForFullWrite(ws) // copyDir needs files that are not being replaced
+	waitForFullWrite(ws) // it replaces files, and copyDir could miss one
 	check("without Close", filepath.Join(copyDir(t, dir), "state.json"))
 	require.NoError(t, ws.Close())
 	check("after Close", path)
 }
 
-// countingOC counts full writes: each one marshals the overall context once.
+// countingOC counts full writes: Overall is turned into JSON once in each.
 type countingOC struct{ fullWrites *atomic.Int64 }
 
 func (c countingOC) MarshalJSON() ([]byte, error) {
@@ -147,7 +147,7 @@ func (c countingOC) MarshalJSON() ([]byte, error) {
 	return []byte("{}"), nil
 }
 
-// Updates must stay cheap however big the run is, while full writes run in the background.
+// If JobUpdate waited for full writes, it would take longer the more jobs the run has.
 func TestJsonSerializer_JobUpdateStaysFastAtScale(t *testing.T) {
 	for _, jobs := range []int{1_000, 20_000} {
 		t.Run(fmt.Sprintf("jobs=%d", jobs), func(t *testing.T) {
@@ -164,7 +164,7 @@ func TestJsonSerializer_JobUpdateStaysFastAtScale(t *testing.T) {
 			var sum time.Duration
 			for i := range took {
 				j := run.Jobs[strconv.Itoa(i%jobs)]
-				j.C.Steps++
+				j.C.Execs++
 				run.UpdateJob(j)
 				start := time.Now()
 				require.NoError(t, ws.JobUpdate(j))
