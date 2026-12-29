@@ -258,6 +258,8 @@ func TestProcessor_QueueingDoesNotCopyWaitingJobs(t *testing.T) {
 // because it depends on how busy the machine is.
 func TestProcessor_LargeRunReloads(t *testing.T) {
 	const jobs, steps = 10_000, 5
+	// jorb logs every step, and the workers would spend most of the time waiting for each other to log.
+	defer slog.SetLogLoggerLevel(slog.SetLogLoggerLevel(slog.LevelError))
 	dir := t.TempDir()
 	path := filepath.Join(dir, "state.json")
 	ws, run, err := NewJsonSerializer[MyOverallContext, scaleJC](path)
