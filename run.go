@@ -57,11 +57,16 @@ func (r *Run[OC, JC]) Init() {
 	}
 }
 
+// UpdateJob adds the job to the run, or replaces the one with the same ID, and sets its LastUpdate to now.
+// It only changes the run in memory; saving it is up to the caller.
 func (r *Run[OC, JC]) UpdateJob(j Job[JC]) {
 	r.updateJobs([]Job[JC]{j})
 }
 
-// updateJobs applies all jobs under one lock, so a snapshot sees either all of them or none.
+// updateJobs does the same as UpdateJob for several jobs that belong together, such as a job and its kicks.
+//
+// It holds the lock for the whole list because a checkpoint can copy the run at any moment. Locking for each
+// job separately would let a checkpoint save a finished job without the jobs it kicked.
 func (r *Run[OC, JC]) updateJobs(jobs []Job[JC]) {
 	r.m.Lock()
 	defer r.m.Unlock()

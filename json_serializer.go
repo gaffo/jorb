@@ -442,7 +442,15 @@ func (w *JsonSerializer[OC, JC]) openAppend() error {
 	return nil
 }
 
-// JobUpdate appends one line per job to the write log and syncs it to disk.
+// JobUpdate appends one line per job to the write log, in the order given, and returns once they are synced
+// to disk. It does not rewrite the main checkpoint file; that happens in the background.
+//
+// All lines go out in one write and one sync, so a job with thousands of kicks costs one sync, not thousands.
+// The write can still be cut short by a crash, which is why the order of the jobs matters: see
+// [Serializer].
+//
+// With a CheckpointInterval the timer decides when to checkpoint. Without one, each update asks for a
+// checkpoint. It asks after releasing appendMu, which the checkpoint also needs.
 func (w *JsonSerializer[OC, JC]) JobUpdate(jobs ...Job[JC]) error {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -478,7 +486,12 @@ func (w *JsonSerializer[OC, JC]) JobUpdate(jobs ...Job[JC]) error {
 	return nil
 }
 
-// appendOrUndo removes a partly written append, so that later appends start on a new line.
+// appendOrUndo writes data to the end of the log. If the write fails, it cuts the file back to the size it
+// had before and returns the error.
+//
+// A failed write, for example on a full disk, can leave part of a line behind. The next write would continue
+// on that same line, and the log could not be read back. If cutting the file back also fails, both errors
+// are returned.
 func appendOrUndo(f *os.File, data []byte) error {
 	info, err := f.Stat()
 	if err != nil {

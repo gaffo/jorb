@@ -371,9 +371,19 @@ func (p *Processor[AC, OC, JC]) process(ctx context.Context, r *Run[OC, JC], wg 
 	}
 }
 
+// handleReturn processes one finished Exec call. It starts the next job waiting on the state that just
+// freed up, stores the job's new state along with any jobs it kicked, queues them all for their next
+// states, and saves them. It reports whether the status counts changed.
+//
+// A job and its kicks must be stored and saved together. A job that is saved as done never runs again, so
+// if it were saved without its kicks, nothing would ever create them.
+//
+// The process exits if saving fails, because carrying on would do work that a restart could not recover.
 func (p *Processor[AC, OC, JC]) handleReturn(r *Run[OC, JC], completedJob Return[JC]) bool {
 	p.stateStorage.runNextWaitingJob(completedJob.PriorState)
 
+	// Kicked jobs are named after their parent and position, so a parent that has to run again after a crash
+	// replaces the kicks that were already saved instead of adding duplicates.
 	kicked := make([]Job[JC], 0, len(completedJob.KickRequests)+1)
 	for idx, kickRequest := range completedJob.KickRequests {
 		kicked = append(kicked, Job[JC]{
@@ -383,7 +393,8 @@ func (p *Processor[AC, OC, JC]) handleReturn(r *Run[OC, JC], completedJob Return
 			StateErrors: map[string][]string{},
 		})
 	}
-	// The parent goes last so it is never saved as done without its kicks.
+	// The parent goes last because a crash can cut the log short. If any kick is missing, so is the parent's
+	// new state, and on restart the parent runs again and kicks them all.
 	updated := append(kicked, completedJob.Job)
 
 	r.updateJobs(updated)
