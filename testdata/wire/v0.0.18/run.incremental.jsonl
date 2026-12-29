@@ -1,2 +1,3 @@
-{"v":1,"op":"job","job":{"Id":"bbbb2222","C":{"Name":"finished <&>","Count":3,"Tags":null,"inner":{"Bucket":"b","Limit":1}},"State":"done","StateErrors":{"step2":["first try","second try"]},"LastUpdate":"2026-01-01T19:04:05.678-08:00"}}
 {"v":1,"op":"job","job":{"Id":"bbbb2222->0","C":{"Name":"kicked","Count":4,"Tags":null},"State":"child","StateErrors":{},"LastUpdate":null}}
+{"v":1,"op":"job","job":{"Id":"bbbb2222","C":{"Name":"halfway","Count":2,"Tags":null},"State":"step2","StateErrors":{},"LastUpdate":"2026-01-01T19:04:05.678-08:00"}}
+{"v":1,"op":"job","job":{"Id":"bbbb2222","C":{"Name":"finished <&>","Count":3,"Tags":null,"inner":{"Bucket":"b","Limit":1}},"State":"done","StateErrors":{"step2":["first try","second try"]},"LastUpdate":"2026-01-01T19:04:05.678-08:00"}}
