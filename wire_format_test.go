@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,12 +13,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// testdata/wire holds files written by a released jorb (see the directory name). People resume runs across
-// upgrades, so every release must read them, and must keep writing the same format so a run can also go back.
+// These tests protect the format of the files jorb keeps on disk. People resume runs after upgrading jorb,
+// and sometimes go back to the older version, so each version must read the files of the others.
 //
-// If one of these tests fails, the change breaks files already on disk. Do not edit the existing files to
-// make it pass: that is a breaking change and needs a deliberate decision.
+// wireDir holds files written by the released version it is named after. If a test here fails, the change
+// being tested breaks files that people already have. AGENTS.md says what to do then.
 const wireDir = "testdata/wire/v0.0.18"
+
+const (
+	checkpointFile     = "run.json"
+	oldCheckpointFile  = "run.json.old"
+	logFile            = "run.incremental.jsonl"
+	firstSetAsideFile  = "run.incremental.sealed.000001.jsonl"
+	secondSetAsideFile = "run.incremental.sealed.000002.jsonl"
+)
 
 type wireOverall struct {
 	Bucket string
@@ -31,156 +40,258 @@ type wireJob struct {
 	Inner *wireOverall `json:"inner,omitempty"`
 }
 
-func wireTime() *time.Time {
-	t := time.Date(2026, 1, 2, 3, 4, 5, 678_000_000, time.UTC)
-	return &t
-}
-
 var wireOC = wireOverall{Bucket: "a<b>&c", Limit: 7}
 
-// Jobs in the checkpoint.
-func wireCheckpointJobs() []Job[wireJob] {
-	return []Job[wireJob]{
-		{Id: "aaaa1111", C: wireJob{Name: "waiting <&> \"q\" é", Count: 1, Tags: []string{"x", "y"}}, State: TRIGGER_STATE_NEW, StateErrors: map[string][]string{}, LastUpdate: wireTime()},
-		{Id: "bbbb2222", C: wireJob{Name: "overwritten by the log"}, State: TRIGGER_STATE_NEW, StateErrors: map[string][]string{}, LastUpdate: wireTime()},
+// wireJobs returns the jobs saved in each file of wireDir. Job bbbb2222 is in all of them, one step further
+// each time, so the state it is restored in shows which file was read last.
+//
+// Between them the jobs cover what a real run saves: errors from failed attempts, times in UTC and in a local
+// time zone, a newly kicked job that has no time yet, and text that JSON encoders may escape.
+func wireJobs() map[string][]Job[wireJob] {
+	utc := time.Date(2026, 1, 2, 3, 4, 5, 678_000_000, time.UTC)
+	local := utc.In(time.FixedZone("", -8*60*60))
+	noErrors := map[string][]string{}
+
+	return map[string][]Job[wireJob]{
+		checkpointFile: {
+			{Id: "aaaa1111", C: wireJob{Name: "waiting <&> \"q\" é", Count: 1, Tags: []string{"x", "y"}}, State: TRIGGER_STATE_NEW, StateErrors: map[string][]string{TRIGGER_STATE_NEW: {"timed out <1s>"}}, LastUpdate: &local},
+			{Id: "bbbb2222", C: wireJob{Name: "just added"}, State: TRIGGER_STATE_NEW, StateErrors: noErrors, LastUpdate: &utc},
+		},
+		firstSetAsideFile: {
+			{Id: "bbbb2222", C: wireJob{Name: "first step", Count: 1}, State: "step1", StateErrors: noErrors, LastUpdate: &local},
+		},
+		secondSetAsideFile: {
+			{Id: "bbbb2222", C: wireJob{Name: "second step", Count: 2}, State: "step2", StateErrors: noErrors, LastUpdate: &local},
+		},
+		logFile: {
+			{Id: "bbbb2222", C: wireJob{Name: "finished <&>", Count: 3, Inner: &wireOverall{Bucket: "b", Limit: 1}}, State: "done", StateErrors: map[string][]string{"step2": {"first try", "second try"}}, LastUpdate: &local},
+			{Id: "bbbb2222->0", C: wireJob{Name: "kicked", Count: 4}, State: "child", StateErrors: noErrors},
+		},
 	}
 }
 
-// Jobs in the write log, newer than the checkpoint.
-func wireLogJobs() []Job[wireJob] {
-	return []Job[wireJob]{
-		{Id: "bbbb2222", C: wireJob{Name: "finished <&>", Count: 2, Inner: &wireOverall{Bucket: "b", Limit: 1}}, State: "done", StateErrors: map[string][]string{TRIGGER_STATE_NEW: {"first try", "second try"}}, LastUpdate: wireTime()},
-		{Id: "bbbb2222->0", C: wireJob{Name: "kicked", Count: 3}, State: "child", StateErrors: map[string][]string{}, LastUpdate: wireTime()},
-	}
-}
-
-func nonEmptyLines(t *testing.T, path string) [][]byte {
+// openWireRun opens a new run in dir and fills it with the jobs that belong in the checkpoint file.
+func openWireRun(t *testing.T, dir string) *JsonSerializer[wireOverall, wireJob] {
 	t.Helper()
-	data, err := os.ReadFile(path)
-	require.NoError(t, err)
-	var out [][]byte
-	for _, line := range bytes.Split(data, []byte("\n")) {
-		if len(line) > 0 {
-			out = append(out, line)
-		}
-	}
-	return out
-}
-
-func TestWireFormat_ReadsReleasedFiles(t *testing.T) {
-	t.Parallel()
-
-	// The active log and a sealed log hold the same records; a crash during a checkpoint leaves the sealed one.
-	for _, logName := range []string{"run.incremental.jsonl", "run.incremental.sealed.000001.jsonl"} {
-		dir := t.TempDir()
-		for src, dst := range map[string]string{"run.json": "run.json", "run.incremental.jsonl": logName} {
-			data, err := os.ReadFile(filepath.Join(wireDir, src))
-			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(filepath.Join(dir, dst), data, 0600))
-		}
-		ws, got, err := NewJsonSerializer[wireOverall, wireJob](filepath.Join(dir, "run.json"))
-		require.NoError(t, err, logName)
-		require.NoError(t, ws.Close())
-
-		want := map[string]Job[wireJob]{}
-		for _, j := range append(wireCheckpointJobs(), wireLogJobs()...) {
-			want[j.Id] = j
-		}
-		require.Equal(t, "wire", got.Name)
-		require.Equal(t, wireOC, got.Overall)
-		require.Len(t, got.Jobs, len(want), logName)
-		for id, w := range want {
-			g := got.Jobs[id]
-			require.NotNil(t, g.LastUpdate)
-			g.LastUpdate, w.LastUpdate = nil, nil // replay stamps the time it ran
-			require.Equal(t, w, g, "%s: job %s", logName, id)
-		}
-	}
-}
-
-func TestWireFormat_WritesReleasedFormat(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	ws, r, err := NewJsonSerializer[wireOverall, wireJob](filepath.Join(dir, "run.json"))
+	ws, r, err := NewJsonSerializer[wireOverall, wireJob](filepath.Join(dir, checkpointFile))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ws.Close() })
 	r.Name = "wire"
 	r.Overall = wireOC
-	for _, j := range wireCheckpointJobs() {
+	for _, j := range wireJobs()[checkpointFile] {
 		r.Jobs[j.Id] = j
 	}
 	require.NoError(t, ws.CheckpointSync())
-	want, err := os.ReadFile(filepath.Join(wireDir, "run.json"))
+	return ws
+}
+
+// TestWireFormat_Generate writes the files in wireDir. It only runs when WIRE_FORMAT_OUT names a folder, and
+// is meant to be run inside a checkout of a released version, so that the released code writes the files.
+//
+// Each log is written as the current log and then saved under its final name, which is all that setting a log
+// aside does to it.
+func TestWireFormat_Generate(t *testing.T) {
+	out := os.Getenv("WIRE_FORMAT_OUT")
+	if out == "" {
+		t.Skip("WIRE_FORMAT_OUT is not set")
+	}
+	dir := t.TempDir()
+	ws := openWireRun(t, dir)
+	copyFile(t, filepath.Join(dir, checkpointFile), filepath.Join(out, checkpointFile))
+	for _, name := range []string{firstSetAsideFile, secondSetAsideFile, logFile} {
+		require.NoError(t, ws.CheckpointSync()) // empties the log
+		for _, j := range wireJobs()[name] {
+			require.NoError(t, ws.JobUpdate(j))
+		}
+		copyFile(t, filepath.Join(dir, logFile), filepath.Join(out, name))
+	}
+}
+
+// TestWireFormat_ReadsReleasedFiles opens the released files in each combination that v0.0.18 can load, and
+// checks that every job comes back in its newest state. A crash during a checkpoint leaves one set-aside log;
+// v0.0.18 also accepts several, in the order of their numbers.
+func TestWireFormat_ReadsReleasedFiles(t *testing.T) {
+	t.Parallel()
+
+	type file struct{ from, to string }
+	tests := []struct {
+		name  string
+		files []file // in the order they must be applied
+	}{
+		{"checkpoint and log", []file{{checkpointFile, checkpointFile}, {logFile, logFile}}},
+		{"stopped during a checkpoint", []file{{checkpointFile, checkpointFile}, {logFile, firstSetAsideFile}}},
+		{"two set-aside logs", []file{{checkpointFile, checkpointFile}, {firstSetAsideFile, firstSetAsideFile}, {secondSetAsideFile, secondSetAsideFile}}},
+		{"two set-aside logs and a log", []file{{checkpointFile, checkpointFile}, {firstSetAsideFile, firstSetAsideFile}, {secondSetAsideFile, secondSetAsideFile}, {logFile, logFile}}},
+		{"only the old checkpoint", []file{{checkpointFile, oldCheckpointFile}}},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			want := map[string]Job[wireJob]{}
+			fromLog := map[string]bool{}
+			for _, f := range tt.files {
+				copyFile(t, filepath.Join(wireDir, f.from), filepath.Join(dir, f.to))
+				for _, j := range wireJobs()[f.from] {
+					want[j.Id] = j
+					fromLog[j.Id] = f.from != checkpointFile
+				}
+			}
+
+			ws, got, err := NewJsonSerializer[wireOverall, wireJob](filepath.Join(dir, checkpointFile))
+			require.NoError(t, err)
+			require.NoError(t, ws.Close())
+
+			require.Equal(t, "wire", got.Name)
+			require.Equal(t, wireOC, got.Overall)
+			require.Len(t, got.Jobs, len(want))
+			for id, w := range want {
+				g := got.Jobs[id]
+				require.NotNil(t, g.LastUpdate, id)
+				// Loading a job from a log sets its time to now, so only the others keep the saved time.
+				if !fromLog[id] {
+					require.Equal(t, w.LastUpdate.Format(time.RFC3339Nano), g.LastUpdate.Format(time.RFC3339Nano), id)
+				}
+				g.LastUpdate, w.LastUpdate = nil, nil
+				require.Equal(t, w, g)
+			}
+		})
+	}
+}
+
+// TestWireFormat_WritesReleasedFormat saves the same jobs with the current code and checks that it writes the
+// same JSON, under the same file names, as the released version did.
+func TestWireFormat_WritesReleasedFormat(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	ws := openWireRun(t, dir)
+	want, err := os.ReadFile(filepath.Join(wireDir, checkpointFile))
 	require.NoError(t, err)
-	got, err := os.ReadFile(filepath.Join(dir, "run.json"))
+	got, err := os.ReadFile(filepath.Join(dir, checkpointFile))
 	require.NoError(t, err)
 	require.JSONEq(t, string(want), string(got))
 
-	wantLines := nonEmptyLines(t, filepath.Join(wireDir, "run.incremental.jsonl"))
-	require.Len(t, wantLines, len(wireLogJobs()))
-	for i, j := range wireLogJobs() {
-		// A checkpoint may move the log aside at any time, so repeat until the line is there to look at.
-		lines := untilLogged(t, func() string {
-			require.NoError(t, ws.JobUpdate(j))
-			require.NoError(t, ws.JobUpdate(j))
-			return filepath.Join(dir, "run.incremental.jsonl")
-		})
-		require.JSONEq(t, string(wantLines[i]), string(lines[len(lines)-1]))
-	}
-}
-
-func untilLogged(t *testing.T, write func() string) [][]byte {
-	t.Helper()
-	for attempt := 0; attempt < 20; attempt++ {
-		if lines := nonEmptyLines(t, write()); len(lines) > 0 {
-			return lines
+	for _, name := range []string{firstSetAsideFile, secondSetAsideFile, logFile} {
+		jobs := wireJobs()[name]
+		wantLines := readLines(t, filepath.Join(wireDir, name))
+		require.Len(t, wantLines, len(jobs), name)
+		for i, j := range jobs {
+			lines := untilLogged(t, func() string {
+				require.NoError(t, ws.JobUpdate(j))
+				return filepath.Join(dir, logFile)
+			})
+			require.JSONEq(t, string(wantLines[i]), string(lines[len(lines)-1]), name)
 		}
 	}
-	require.Fail(t, "nothing was written to the log")
-	return nil
 }
 
-// Runs real jobs with kicks, so anything the processor adds to the log is covered too.
-func TestWireFormat_ProcessorLogHasOnlyKnownFields(t *testing.T) {
+// TestWireFormat_RealRunUsesOnlyKnownFields runs jobs through a processor, including one that fails and is
+// retried and some that kick others, and checks the names of all fields in the files that leaves behind. This
+// catches fields that are only written in some situations and so are missing from the released files.
+func TestWireFormat_RealRunUsesOnlyKnownFields(t *testing.T) {
 	t.Parallel()
 
+	const failOnce = -1
 	states := []State[struct{}, wireOverall, wireJob]{
 		{
 			TriggerState: TRIGGER_STATE_NEW,
 			Concurrency:  1,
 			Exec: func(ctx context.Context, ac struct{}, oc wireOverall, jc wireJob) (wireJob, string, []KickRequest[wireJob], error) {
+				if jc.Count == failOnce {
+					jc.Count = 0
+					return jc, TRIGGER_STATE_NEW, nil, errors.New("failed once")
+				}
 				return jc, "done", []KickRequest[wireJob]{{C: jc, State: "done"}, {C: jc, State: "done"}}, nil
 			},
 		},
 		{TriggerState: "done", Terminal: true},
 	}
+
+	var dir string
+	var ws *JsonSerializer[wireOverall, wireJob]
 	lines := untilLogged(t, func() string {
-		dir := t.TempDir()
-		ws, r, err := NewJsonSerializer[wireOverall, wireJob](filepath.Join(dir, "run.json"))
+		dir = t.TempDir()
+		var r *Run[wireOverall, wireJob]
+		var err error
+		ws, r, err = NewJsonSerializer[wireOverall, wireJob](filepath.Join(dir, checkpointFile))
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = ws.Close() })
+		r.AddJob(wireJob{Count: failOnce})
 		for i := 0; i < 10; i++ {
 			r.AddJob(wireJob{Count: i})
 		}
 		p, err := NewProcessor(struct{}{}, states, ws, nil)
 		require.NoError(t, err)
 		require.NoError(t, p.Exec(context.Background(), r))
-		return filepath.Join(dir, "run.incremental.jsonl")
+		return filepath.Join(dir, logFile)
 	})
 	for _, line := range lines {
-		var rec, job map[string]json.RawMessage
-		require.NoError(t, json.Unmarshal(line, &rec))
-		require.NoError(t, json.Unmarshal(rec["job"], &job))
-		require.ElementsMatch(t, []string{"v", "op", "job"}, keys(rec), string(line))
-		require.ElementsMatch(t, []string{"Id", "C", "State", "StateErrors", "LastUpdate"}, keys(job), string(line))
+		record := requireFields(t, line, "v", "op", "job")
+		require.Equal(t, "1", string(record["v"]), string(line))
+		require.Equal(t, `"job"`, string(record["op"]), string(line))
+		requireJobFields(t, record["job"])
 	}
+
+	require.NoError(t, ws.CheckpointSync())
+	data, err := os.ReadFile(filepath.Join(dir, checkpointFile))
+	require.NoError(t, err)
+	run := requireFields(t, data, "Name", "Jobs", "Overall")
+	var jobs map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(run["Jobs"], &jobs))
+	require.Len(t, jobs, 33, "11 jobs that kicked 2 each")
+	for _, job := range jobs {
+		requireJobFields(t, job)
+	}
+	require.Contains(t, string(data), "failed once")
 }
 
-func keys(m map[string]json.RawMessage) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
+func requireJobFields(t *testing.T, job []byte) {
+	t.Helper()
+	requireFields(t, job, "Id", "C", "State", "StateErrors", "LastUpdate")
+}
+
+// requireFields checks that object is a JSON object with exactly the given field names, and returns the
+// undecoded value of each.
+func requireFields(t *testing.T, object []byte, want ...string) map[string]json.RawMessage {
+	t.Helper()
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(object, &fields))
+	got := make([]string, 0, len(fields))
+	for name := range fields {
+		got = append(got, name)
 	}
-	return out
+	require.ElementsMatch(t, want, got, string(object))
+	return fields
+}
+
+// untilLogged calls write, which saves something and returns the path of the log, and returns the lines in
+// that log. A checkpoint can empty the log at any time, including between saving and reading, so it tries
+// again if the log is empty.
+func untilLogged(t *testing.T, write func() string) [][]byte {
+	t.Helper()
+	for attempt := 0; attempt < 50; attempt++ {
+		if lines := readLines(t, write()); len(lines) > 0 {
+			return lines
+		}
+	}
+	require.Fail(t, "the log was empty every time")
+	return nil
+}
+
+// readLines returns the lines of a file without the empty ones.
+func readLines(t *testing.T, path string) [][]byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	return bytes.FieldsFunc(data, func(r rune) bool { return r == '\n' })
+}
+
+func copyFile(t *testing.T, from, to string) {
+	t.Helper()
+	data, err := os.ReadFile(from)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(to, data, 0644))
 }
