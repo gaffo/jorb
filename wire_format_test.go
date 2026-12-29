@@ -125,7 +125,7 @@ func TestWireFormat_ReadsReleasedFiles(t *testing.T) {
 	require.Len(t, got.Jobs, 3)
 	checkpoint, log := wireJobs()
 
-	// Times of jobs in a log are not compared, because loading a log may set them to now.
+	// Times of jobs in a log are not compared, because v0.0.18 sets them to now when it loads a log.
 	waiting := got.Jobs[checkpoint[0].Id]
 	require.NotNil(t, waiting.LastUpdate)
 	require.Equal(t, checkpoint[0].LastUpdate.Format(time.RFC3339Nano), waiting.LastUpdate.Format(time.RFC3339Nano))
@@ -175,7 +175,7 @@ func TestWireFormat_SetAsideLogName(t *testing.T) {
 		dir := t.TempDir()
 		ws := saveWireCheckpoint(t, dir)
 		require.NoError(t, os.Mkdir(filepath.Join(dir, checkpointFile+".tmp"), 0700))
-		_ = ws.JobUpdate(log[0]) // fails if a checkpoint already has, and then the set-aside log is empty
+		require.NoError(t, ws.JobUpdate(log[0]))
 		require.Error(t, ws.Close())
 		return filepath.Join(dir, setAsideFile)
 	})
@@ -194,16 +194,16 @@ func TestWireFormat_KickedJobRecords(t *testing.T) {
 	lines := untilLogged(t, func() string {
 		dir := t.TempDir()
 		ws, r := openWireRun(t, dir)
-		t.Cleanup(func() { _ = ws.Close() })
 		r.AddJob(wireJob{})
+		// With a folder in place of the .tmp file, run.json can't be rewritten and the set-aside log is not deleted.
+		require.NoError(t, os.Mkdir(filepath.Join(dir, checkpointFile+".tmp"), 0700))
 		p, err := NewProcessor(struct{}{}, states, ws, nil)
 		require.NoError(t, err)
-		ws.fullWriteMu.Lock() // no full write can start, so the log stays where it is
-		err = p.Exec(context.Background(), r)
-		ws.fullWriteMu.Unlock()
-		require.NoError(t, err)
-		return filepath.Join(dir, logFile)
+		require.NoError(t, p.Exec(context.Background(), r))
+		require.Error(t, ws.Close())
+		return filepath.Join(dir, setAsideFile)
 	})
+	require.Len(t, lines, 2)
 	for _, line := range lines {
 		var record struct {
 			V  int
