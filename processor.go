@@ -382,8 +382,8 @@ func (p *Processor[AC, OC, JC]) process(ctx context.Context, r *Run[OC, JC], wg 
 func (p *Processor[AC, OC, JC]) handleReturn(r *Run[OC, JC], completedJob Return[JC]) bool {
 	p.stateStorage.runNextWaitingJob(completedJob.PriorState)
 
-	// Kicked jobs are named after their parent and position, so a parent that has to run again after a crash
-	// replaces the kicks that were already saved instead of adding duplicates.
+	// Kicked jobs are named after their parent and position, so a parent that runs again after a crash adds no
+	// duplicate entries to the run, but kicks that were already saved can run as well as the new ones.
 	kicked := make([]Job[JC], 0, len(completedJob.KickRequests)+1)
 	for idx, kickRequest := range completedJob.KickRequests {
 		kicked = append(kicked, Job[JC]{

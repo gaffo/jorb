@@ -449,8 +449,8 @@ func (w *JsonSerializer[OC, JC]) openAppend() error {
 // The write can still be cut short by a crash, which is why the order of the jobs matters: see
 // [Serializer].
 //
-// With a CheckpointInterval the timer decides when to checkpoint. Without one, each update asks for a
-// checkpoint. It asks after releasing appendMu, which the checkpoint also needs.
+// If the write fails, for example on a full disk, the log is left exactly as it is, possibly with part of a line
+// at the end. The processor then stops the program with the error.
 func (w *JsonSerializer[OC, JC]) JobUpdate(jobs ...Job[JC]) error {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -471,7 +471,7 @@ func (w *JsonSerializer[OC, JC]) JobUpdate(jobs ...Job[JC]) error {
 		w.appendMu.Unlock()
 		return errors.New("json serializer closed")
 	}
-	if err := appendOrUndo(w.appendFile, buf.Bytes()); err != nil {
+	if _, err := w.appendFile.Write(buf.Bytes()); err != nil {
 		w.appendMu.Unlock()
 		return err
 	}
@@ -482,23 +482,6 @@ func (w *JsonSerializer[OC, JC]) JobUpdate(jobs ...Job[JC]) error {
 	w.appendMu.Unlock()
 	if w.ticker == nil {
 		w.scheduleCheckpoint()
-	}
-	return nil
-}
-
-// appendOrUndo writes data to the end of the log. If the write fails, it cuts the file back to the size it
-// had before and returns the error.
-//
-// A failed write, for example on a full disk, can leave part of a line behind. The next write would continue
-// on that same line, and the log could not be read back. If cutting the file back also fails, both errors
-// are returned.
-func appendOrUndo(f *os.File, data []byte) error {
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		return errors.Join(err, f.Truncate(info.Size()))
 	}
 	return nil
 }
