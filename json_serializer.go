@@ -10,8 +10,8 @@
 //
 // # Write Path (JobUpdate)
 //
-// Each JobUpdate appends a single JSONL line to the active .incremental.jsonl file
-// and fsyncs it for durability.
+// Each JobUpdate appends one JSONL line per job to the active .incremental.jsonl file
+// in a single write, and fsyncs it for durability.
 //
 // # Checkpoint Path (Background)
 //
@@ -442,23 +442,36 @@ func (w *JsonSerializer[OC, JC]) openAppend() error {
 	return nil
 }
 
-// JobUpdate appends one JSON object per line (hot path) and schedules an asynchronous full checkpoint
-// when the append succeeds (coalesced with other work). scheduleCheckpoint runs after [appendMu] is released
-// so the checkpoint goroutine never blocks on the append lock.
-func (w *JsonSerializer[OC, JC]) JobUpdate(job Job[JC]) error {
+// JobUpdate appends one line per job to the write log, in the order given, and returns once they are synced
+// to disk. It does not rewrite the main checkpoint file; that happens in the background.
+//
+// All lines go out in one write and one sync, so a job with thousands of kicks costs one sync, not thousands.
+// The write can still be cut short by a crash, which is why the order of the jobs matters: see
+// [Serializer].
+//
+// If the write fails, for example on a full disk, the log is left exactly as it is, possibly with part of a line
+// at the end. The processor then stops the program with the error.
+func (w *JsonSerializer[OC, JC]) JobUpdate(jobs ...Job[JC]) error {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	for _, job := range jobs {
+		rec := struct {
+			V   int     `json:"v"`
+			Op  string  `json:"op"`
+			Job Job[JC] `json:"job"`
+		}{V: jsonlRecordVersion, Op: "job", Job: job}
+		if err := enc.Encode(rec); err != nil {
+			return err
+		}
+	}
+
 	w.appendMu.Lock()
 	if w.appendFile == nil {
 		w.appendMu.Unlock()
 		return errors.New("json serializer closed")
 	}
-	enc := json.NewEncoder(w.appendFile)
-	enc.SetEscapeHTML(false)
-	rec := struct {
-		V   int     `json:"v"`
-		Op  string  `json:"op"`
-		Job Job[JC] `json:"job"`
-	}{V: jsonlRecordVersion, Op: "job", Job: job}
-	if err := enc.Encode(rec); err != nil {
+	if _, err := w.appendFile.Write(buf.Bytes()); err != nil {
 		w.appendMu.Unlock()
 		return err
 	}
