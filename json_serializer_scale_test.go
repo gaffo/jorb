@@ -81,7 +81,7 @@ func TestKillChild(t *testing.T) {
 	}
 	if os.Getenv("JORB_KILL_BREAK") != "" {
 		// Save once, then put a folder in the way of the .tmp file so that every later full write fails.
-		require.NoError(t, ws.CheckpointSync())
+		require.NoError(t, fullWrite(ws))
 		require.NoError(t, os.Mkdir(path+".tmp", 0700))
 	}
 	p, err := NewProcessor(MyAppContext{}, stepStates(steps), ackSerializer{ws}, &NilStatusListener{})
@@ -123,8 +123,8 @@ func killChild(t *testing.T, path string, jobs, steps, killAfter int, onAck func
 	return other + stderr.String(), err
 }
 
-// removeTornLine does what the README tells people to do when a crash cut the last line of a log short: delete
-// that line. It fails the test if anything but an unfinished last line is wrong.
+// removeTornLine deletes the last line of a log if a crash cut it short, as a person would have to before
+// opening the run again. It fails the test if anything but an unfinished last line is wrong.
 func removeTornLine(t *testing.T, dir string, openErr error) {
 	t.Helper()
 	logs, err := filepath.Glob(filepath.Join(dir, "*.jsonl"))

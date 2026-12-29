@@ -53,39 +53,6 @@ func TestJsonSerializer_ReplayOnRestart(t *testing.T) {
 	assert.Equal(t, "x", got.C.Name)
 }
 
-func TestJsonSerializer_CheckpointSyncClearsIncrementalArtifacts(t *testing.T) {
-	dir := t.TempDir()
-	cp := filepath.Join(dir, "state.json")
-
-	ws, run, err := NewJsonSerializer[MyOverallContext, MyJobContext](cp)
-	require.NoError(t, err)
-	defer ws.Close()
-
-	j := Job[MyJobContext]{Id: "0", State: "a", C: MyJobContext{}, StateErrors: map[string][]string{}}
-	run.UpdateJob(j)
-	require.NoError(t, ws.JobUpdate(j))
-
-	dirEntries := globIncremental(dir, t)
-	require.NotEmpty(t, dirEntries)
-
-	require.NoError(t, ws.CheckpointSync())
-
-	sealed, err := filepath.Glob(filepath.Join(dir, "*.incremental.sealed.*"))
-	require.NoError(t, err)
-	assert.Empty(t, sealed, "checkpoint should remove sealed JSONL segments")
-	active := filepath.Join(dir, "state.incremental.jsonl")
-	fi, err := os.Stat(active)
-	require.NoError(t, err)
-	assert.Equal(t, int64(0), fi.Size(), "active append file is reopened empty after checkpoint")
-}
-
-func globIncremental(dir string, t *testing.T) []string {
-	t.Helper()
-	m, err := filepath.Glob(filepath.Join(dir, "*.incremental*"))
-	require.NoError(t, err)
-	return m
-}
-
 func TestJsonSerializer_CloseFinalCheckpointClearsSealedSegments(t *testing.T) {
 	dir := t.TempDir()
 	cp := filepath.Join(dir, "state.json")

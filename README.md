@@ -111,8 +111,6 @@ This is passed into each state exec function invocation
 This is the overall state for your job, store state (generally immutable) here for values that all of your jobs in a Run will need. 
 I'll store things like a database name, or file name or work directory that is specific to that run.
 
-Don't change it while the run is executing. It is shared by every exec and saved in the background, so changing a map in it can crash the program.
-
 This is passed into each state exec function invocation
 
 ## JC: Job Context
@@ -122,8 +120,6 @@ will need.
 This is passed into each state exec function invocation. You mutate it locally and return the updated JC.
 
 *NOTE*: These fields need to be JSON serialzable.
-
-A JC is plain data. Each exec gets its own copy of it, including its maps, slices and whatever its pointers point to, so you can change them in place. Things your jobs share, like a client, a lock or a counter, go in the AC, or in a field tagged `json:"-"`. Anywhere else, each exec would get its own copy of them.
 
 ## Job
 A job has a State (string) and a JC which contains your workflow specific state for each job. Jobs also track their state transitions, parent jobs, and errors per state.
@@ -174,18 +170,7 @@ You can use a nil one but I hook this up to a hash of progress bars per state to
 You have to have one cause I'm too lazy to deal with nil.
 
 # Persistence (JsonSerializer)
-Call `NewJsonSerializer` with a file path, pass the returned `*JsonSerializer` and `*Run` into `NewProcessor`, and call `Close()` on shutdown to write the whole run one last time.
-
-* **Starting:** you get back the run saved in that file, continued from the last job update. If there is no file, the run is empty, so add your jobs. The file is created when the first job finishes a step.
-* **Each job update** is added to a log next to the run file, without waiting for anything else. The whole run file is rewritten in the background while jobs run, one rewrite at a time.
-* **If saving fails** (the disk is full, say), the processor exits, because carrying on would lose work. `CheckpointSync()` and `Close()` return the error. The logs stay on disk, and the next start picks them up.
-
-What you can lose:
-
-* **App crash or `kill -9`:** no saved updates, once the run file exists. Before that the next start is empty and you add your jobs again.
-* **Power loss or OS crash:** possibly the updates since the last rewrite of the run file, because the log is not synced to the drive.
-
-If a crash cuts the last line of a log short, `NewJsonSerializer` returns an error with the file and line number and changes nothing. That update was never saved, so delete the line and start again.
+Use `NewJsonSerializer` with a checkpoint file path and `JsonSerializerConfig{}`, pass the returned `*JsonSerializer` and `*Run` into `NewProcessor`, and call `Close()` on shutdown so the final checkpoint is written and incremental JSONL files are merged away. That gives incremental JSONL appends on each completion plus periodic full checkpoints.
 
 If you do not need disk persistence, use `NilSerializer` as the persistence argument (no-op append/checkpoint).
 
@@ -196,7 +181,9 @@ This does all the work: construct it with an app context and states, then `Exec`
 This is super alpha software. I am point releasing it every breaking change at the v0.0.x level. 
 
 There are several places where I just log.Fatal if the app is in an invalid state especially if a unknown state string is found. The nice thing
-is every job completion goes to the write log, so you usually lose little information.
+is the app tries to checkpoint the run file state every job completion, so you usually lose little information.
+
+State saving: about that, work is definitely queueing up before it gets serialized. I need to optimize this better with batching so I'm not doing as many expensive saves.
 
 Throughput: speaking of throughput, there's definitely room for improvement here.  Too much work is getting queued up for the processors. 
 Too much work is stacking up on the return queue.

@@ -1,7 +1,7 @@
 package jorb
 
 // Serializer is how [Processor] records job updates between checkpoints. [JsonSerializer] implements it
-// with append-only JSONL; checkpoints are scheduled internally (see [JsonSerializer.CheckpointSync] for a synchronous flush).
+// with append-only JSONL; checkpoints are scheduled internally.
 type Serializer[OC any, JC any] interface {
 	JobUpdate(job Job[JC]) error
 	Deserialize() (*Run[OC, JC], error)

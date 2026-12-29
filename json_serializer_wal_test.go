@@ -76,6 +76,13 @@ func waitForFullWrite[OC, JC any](ws *JsonSerializer[OC, JC]) {
 	defer ws.ckMu.Unlock()
 }
 
+// fullWrite does one full write now and returns its error.
+func fullWrite[OC, JC any](ws *JsonSerializer[OC, JC]) error {
+	ws.ckMu.Lock()
+	defer ws.ckMu.Unlock()
+	return ws.checkpoint()
+}
+
 func logFiles(t *testing.T, dir string) []string {
 	t.Helper()
 	var logs []string
@@ -160,7 +167,7 @@ func TestJsonSerializer_UpdatesContinueDuringFullWriteAndSurviveCrash(t *testing
 		assert.NoError(t, ws.JobUpdate(j))
 	}
 	update(1)
-	require.NoError(t, ws.CheckpointSync())
+	waitForFullWrite(ws)
 
 	g := &gate{entered: make(chan struct{}), release: make(chan struct{})}
 	gates.Store(g)
@@ -213,7 +220,7 @@ func TestJsonSerializer_FailedFullWriteStopsSaving(t *testing.T) {
 			run.UpdateJob(walJob("a", 1))
 			if savedBefore {
 				require.NoError(t, ws.JobUpdate(run.Jobs["a"]))
-				require.NoError(t, ws.CheckpointSync())
+				waitForFullWrite(ws)
 			}
 
 			// A folder in the way of the .tmp file makes the full write fail.
@@ -229,7 +236,6 @@ func TestJsonSerializer_FailedFullWriteStopsSaving(t *testing.T) {
 			for name, err := range map[string]error{
 				"JobUpdate":       ws.JobUpdate(run.Jobs["a"]),
 				"JobUpdate again": ws.JobUpdate(run.Jobs["a"]),
-				"CheckpointSync":  ws.CheckpointSync(),
 				"Close":           ws.Close(),
 				"Close again":     ws.Close(),
 			} {
@@ -256,7 +262,8 @@ func TestJsonSerializer_OldLogIsKeptUntilStateFileIsReplaced(t *testing.T) {
 	ws, run, err := NewJsonSerializer[MyOverallContext, MyJobContext](cp)
 	require.NoError(t, err)
 	run.UpdateJob(walJob("a", 1))
-	require.NoError(t, ws.CheckpointSync())
+	require.NoError(t, ws.JobUpdate(run.Jobs["a"]))
+	waitForFullWrite(ws)
 	saved, err := os.ReadFile(cp)
 	require.NoError(t, err)
 
@@ -292,7 +299,6 @@ func TestJsonSerializer_FailedLogWriteStopsSaving(t *testing.T) {
 	run.UpdateJob(walJob("a", 2))
 	require.ErrorContains(t, ws.JobUpdate(run.Jobs["a"]), "write to log")
 	require.ErrorContains(t, ws.JobUpdate(run.Jobs["a"]), "write to log")
-	require.ErrorContains(t, ws.CheckpointSync(), "write to log")
 	require.ErrorContains(t, ws.Close(), "write to log")
 	requireSameFiles(t, before, dir)
 }
@@ -305,7 +311,6 @@ func TestJsonSerializer_WritesFailAfterClose(t *testing.T) {
 	require.NoError(t, ws.Close())
 	require.NoError(t, ws.Close())
 	require.ErrorIs(t, ws.JobUpdate(run.Jobs["a"]), errSerializerClosed)
-	require.ErrorIs(t, ws.CheckpointSync(), errSerializerClosed)
 }
 
 // A signal handler and a deferred Close can both call Close. Neither may return before the run is saved.
@@ -451,7 +456,8 @@ func TestJsonSerializer_OpensLeftoverFiles(t *testing.T) {
 			// Saving must work whatever was left behind. Check after one full write, because a second would hide
 			// leftover data that the first one failed to replace.
 			run.UpdateJob(walJob("b", 1))
-			require.NoError(t, ws.CheckpointSync())
+			require.NoError(t, ws.JobUpdate(run.Jobs["b"]))
+			waitForFullWrite(ws)
 			require.Equal(t, len(run.Jobs), checkpointJobs(t, cp))
 			require.NoError(t, ws.JobUpdate(run.Jobs["b"]))
 			require.NoError(t, ws.Close())
@@ -638,11 +644,11 @@ func TestProcessor_FullWriteHasNoDirtyReads(t *testing.T) {
 	}
 
 	<-halfway
-	syncErr := ws.CheckpointSync()
+	writeErr := fullWrite(ws)
 	during := saved()
 	close(release)
 	require.NoError(t, <-done)
-	require.NoError(t, syncErr)
+	require.NoError(t, writeErr)
 	assert.Equal(t, "work", during.State)
 	assert.Equal(t, value("clean"), during.C, "the full write saved changes from an Exec that had not finished")
 

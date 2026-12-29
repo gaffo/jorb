@@ -849,7 +849,7 @@ func TestProcessor_DLQ(t *testing.T) {
 
 // TestProcessor_JsonSerializer_RestartPreservesRun exercises the real persistence path:
 // Processor completion → persistAfterCompletion → Serializer.JobUpdate on the live run,
-// then process exit without an explicit CheckpointSync so restart must recover via checkpoint + JSONL replay.
+// then Close and reopen.
 func TestProcessor_JsonSerializer_RestartPreservesRun(t *testing.T) {
 	t.Parallel()
 

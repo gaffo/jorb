@@ -260,7 +260,7 @@ func (w *JsonSerializer[OC, JC]) openAppendIfNotOpen() error {
 //
 // An error means saving has stopped for good: this and every later call fails, and the caller must stop
 // running jobs, because their progress can't be saved. A background full write has no caller to report to, so
-// its error comes back from the next call here, or from CheckpointSync or Close.
+// its error comes back from the next call here, or from Close.
 func (w *JsonSerializer[OC, JC]) JobUpdate(job Job[JC]) error {
 	w.appendMu.Lock()
 	defer w.appendMu.Unlock()
@@ -305,15 +305,6 @@ func (w *JsonSerializer[OC, JC]) JobUpdate(job Job[JC]) error {
 func (w *JsonSerializer[OC, JC]) stop(err error) error {
 	w.stopErr = err
 	return err
-}
-
-// CheckpointSync writes the whole run to the state file and returns once it is on disk. If a full write is
-// already running, it waits for that one and then does its own, so the file has everything up to this call.
-// After Close it returns an error, because by then another process may be using the files.
-func (w *JsonSerializer[OC, JC]) CheckpointSync() error {
-	w.ckMu.Lock()
-	defer w.ckMu.Unlock()
-	return w.checkpoint()
 }
 
 // checkpoint does one full write from start to finish. The caller must hold ckMu.
