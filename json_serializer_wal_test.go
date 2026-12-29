@@ -346,31 +346,6 @@ func TestJsonSerializer_SecondCloseWaitsForTheFirst(t *testing.T) {
 	}
 }
 
-// Without this, a busy processor could start one full write after another ahead of a waiting CheckpointSync.
-func TestJsonSerializer_WaitingCheckpointSyncGoesFirst(t *testing.T) {
-	t.Parallel()
-	ws, run, err := NewJsonSerializer[countingOC, MyJobContext](filepath.Join(t.TempDir(), "state.json"))
-	require.NoError(t, err)
-	var fullWrites atomic.Int64
-	run.Overall = countingOC{&fullWrites}
-	run.UpdateJob(walJob("a", 1))
-
-	// Between two full writes, with a CheckpointSync that is waiting but has not got the lock yet.
-	ws.ckWaiting.Add(1)
-	require.NoError(t, ws.JobUpdate(run.Jobs["a"]))
-	waitForFullWrite(ws)
-	require.Zero(t, fullWrites.Load(), "JobUpdate started a full write ahead of a waiting CheckpointSync")
-	ws.ckWaiting.Add(-1)
-
-	require.NoError(t, ws.CheckpointSync())
-	require.EqualValues(t, 1, fullWrites.Load())
-	require.Zero(t, ws.ckWaiting.Load())
-	require.NoError(t, ws.JobUpdate(run.Jobs["a"]))
-	waitForFullWrite(ws)
-	require.EqualValues(t, 2, fullWrites.Load(), "JobUpdate must start full writes again once nothing is waiting")
-	require.NoError(t, ws.Close())
-}
-
 func TestJsonSerializer_FolderNameWithPatternCharacters(t *testing.T) {
 	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "run[1]*?")

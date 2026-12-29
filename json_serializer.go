@@ -31,7 +31,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 )
 
 const jsonlRecordVersion = 1
@@ -69,9 +68,8 @@ type JsonSerializer[OC, JC any] struct {
 
 	// ckMu is held for the whole of a full write, so only one runs at a time.
 	// When both locks are needed, ckMu is taken first. JobUpdate is the exception: it only tries ckMu and
-	// never waits for it. Everything else takes it with lockCheckpoint.
-	ckMu      sync.Mutex
-	ckWaiting atomic.Int32 // how many calls are waiting for ckMu
+	// never waits for it.
+	ckMu sync.Mutex
 
 	// appendMu guards the fields below. It is never held while the state file is being written, so a full
 	// write does not hold up job updates.
@@ -281,9 +279,8 @@ func (w *JsonSerializer[OC, JC]) JobUpdate(job Job[JC]) error {
 	}
 
 	// ckMu is taken while a full write is running. Leave that write to finish: this job is in the log, and the
-	// first update after it finishes starts the next one. If CheckpointSync or Close is waiting for its turn,
-	// let it go first: it will save this job too.
-	if w.ckWaiting.Load() > 0 || !w.ckMu.TryLock() {
+	// first update after it finishes starts the next one.
+	if !w.ckMu.TryLock() {
 		return nil
 	}
 
@@ -310,19 +307,11 @@ func (w *JsonSerializer[OC, JC]) stop(err error) error {
 	return err
 }
 
-// lockCheckpoint waits for a running full write to finish and keeps new ones from starting until ckMu is
-// unlocked.
-func (w *JsonSerializer[OC, JC]) lockCheckpoint() {
-	w.ckWaiting.Add(1)
-	w.ckMu.Lock()
-	w.ckWaiting.Add(-1)
-}
-
 // CheckpointSync writes the whole run to the state file and returns once it is on disk. If a full write is
 // already running, it waits for that one and then does its own, so the file has everything up to this call.
 // After Close it returns an error, because by then another process may be using the files.
 func (w *JsonSerializer[OC, JC]) CheckpointSync() error {
-	w.lockCheckpoint()
+	w.ckMu.Lock()
 	defer w.ckMu.Unlock()
 	return w.checkpoint()
 }
@@ -433,7 +422,7 @@ func (w *JsonSerializer[OC, JC]) writeCheckpointAtomic(run *Run[OC, JC]) error {
 // one it had. Pass the returned run to [Processor.Exec].
 func (w *JsonSerializer[OC, JC]) Deserialize() (*Run[OC, JC], error) {
 	// Hold both locks so that no file is renamed or deleted while we read.
-	w.lockCheckpoint()
+	w.ckMu.Lock()
 	defer w.ckMu.Unlock()
 	w.appendMu.Lock()
 	defer w.appendMu.Unlock()
@@ -458,7 +447,7 @@ var _ Serializer[any, any] = (*JsonSerializer[any, any])(nil)
 //
 // If saving had already stopped because of an error, Close writes nothing and returns that error.
 func (w *JsonSerializer[OC, JC]) Close() error {
-	w.lockCheckpoint()
+	w.ckMu.Lock() // waits for a running full write
 	defer w.ckMu.Unlock()
 
 	// A state file with no jobs would look like a saved run at the next start, so don't create one.
