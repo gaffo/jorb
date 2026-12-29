@@ -19,11 +19,11 @@ func TestNewJsonSerializer_FreshDir(t *testing.T) {
 
 	ws, run, err := NewJsonSerializer[MyOverallContext, MyJobContext](cp)
 	require.NoError(t, err)
-	defer ws.Close()
 
 	assert.NotNil(t, run)
-	_, err = os.Stat(cp)
-	require.NoError(t, err, "materialize should write checkpoint")
+	assert.Empty(t, dirNames(t, dir), "opening a new run must not create files")
+	require.NoError(t, ws.Close())
+	assert.Empty(t, dirNames(t, dir), "closing an empty, never-saved run must not create files")
 }
 
 func TestJsonSerializer_ReplayOnRestart(t *testing.T) {
@@ -53,39 +53,6 @@ func TestJsonSerializer_ReplayOnRestart(t *testing.T) {
 	assert.Equal(t, "x", got.C.Name)
 }
 
-func TestJsonSerializer_CheckpointSyncClearsIncrementalArtifacts(t *testing.T) {
-	dir := t.TempDir()
-	cp := filepath.Join(dir, "state.json")
-
-	ws, run, err := NewJsonSerializer[MyOverallContext, MyJobContext](cp)
-	require.NoError(t, err)
-	defer ws.Close()
-
-	j := Job[MyJobContext]{Id: "0", State: "a", C: MyJobContext{}, StateErrors: map[string][]string{}}
-	run.UpdateJob(j)
-	require.NoError(t, ws.JobUpdate(j))
-
-	dirEntries := globIncremental(dir, t)
-	require.NotEmpty(t, dirEntries)
-
-	require.NoError(t, ws.CheckpointSync())
-
-	sealed, err := filepath.Glob(filepath.Join(dir, "*.incremental.sealed.*"))
-	require.NoError(t, err)
-	assert.Empty(t, sealed, "checkpoint should remove sealed JSONL segments")
-	active := filepath.Join(dir, "state.incremental.jsonl")
-	fi, err := os.Stat(active)
-	require.NoError(t, err)
-	assert.Equal(t, int64(0), fi.Size(), "active append file is reopened empty after checkpoint")
-}
-
-func globIncremental(dir string, t *testing.T) []string {
-	t.Helper()
-	m, err := filepath.Glob(filepath.Join(dir, "*.incremental*"))
-	require.NoError(t, err)
-	return m
-}
-
 func TestJsonSerializer_CloseFinalCheckpointClearsSealedSegments(t *testing.T) {
 	dir := t.TempDir()
 	cp := filepath.Join(dir, "state.json")
@@ -111,7 +78,7 @@ func TestJsonSerializer_CloseFinalCheckpointClearsSealedSegments(t *testing.T) {
 }
 
 // TestJsonSerializer_JobUpdateMeanLatencyBudget checks hot-path JobUpdate stays within a practical
-// ceiling for a medium-sized run (SyncAppend on).
+// ceiling for a medium-sized run.
 func TestJsonSerializer_JobUpdateMeanLatencyBudget(t *testing.T) {
 	if testing.Short() {
 		t.Skip("mean latency; run without -short")

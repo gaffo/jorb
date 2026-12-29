@@ -72,15 +72,17 @@ func TestProcessor_PersistsParentAndKicksTogether(t *testing.T) {
 	}
 }
 
+// A full write can start at any moment. If the run had a done job without its kicks then, a crash would lose the kicks.
 func TestProcessor_SnapshotNeverShowsDoneParentWithoutKicks(t *testing.T) {
 	t.Parallel()
 
 	const parents, kicks = 20, 2000
-	r := NewRun[MyOverallContext, MyJobContext]("snapshots", MyOverallContext{})
+	ws, r, err := NewJsonSerializer[MyOverallContext, MyJobContext](filepath.Join(t.TempDir(), "run.json"))
+	require.NoError(t, err)
 	for i := 0; i < parents; i++ {
 		r.AddJob(MyJobContext{})
 	}
-	p, err := NewProcessor(MyAppContext{}, kickStates(kicks, STATE_DONE), nil, nil)
+	p, err := NewProcessor(MyAppContext{}, kickStates(kicks, STATE_DONE), ws, nil)
 	require.NoError(t, err)
 
 	execDone := make(chan error, 1)
@@ -95,17 +97,18 @@ func TestProcessor_SnapshotNeverShowsDoneParentWithoutKicks(t *testing.T) {
 		}
 		doneParents, children := 0, 0
 		r.m.Lock()
-		for id, job := range r.Jobs {
+		for id, job := range r.encoded {
 			if strings.Contains(id, "->") {
 				children++
-			} else if job.State == STATE_DONE {
+			} else if bytes.Contains(job, []byte(`"State":"`+STATE_DONE+`"`)) {
 				doneParents++
 			}
 		}
 		r.m.Unlock()
 		require.Equal(t, doneParents*kicks, children)
 	}
-	require.Len(t, r.Jobs, parents*(1+kicks))
+	require.Len(t, r.encoded, parents*(1+kicks))
+	require.NoError(t, ws.Close())
 }
 
 func TestJsonSerializer_CutLogNeverLosesKicks(t *testing.T) {
@@ -119,7 +122,10 @@ func TestJsonSerializer_CutLogNeverLosesKicks(t *testing.T) {
 	r.AddJob(MyJobContext{})
 	p, err := NewProcessor(MyAppContext{}, kickStates(kicks, STATE_DONE), ws, nil)
 	require.NoError(t, err)
-	require.NoError(t, p.Exec(context.Background(), r))
+	ws.fullWriteMu.Lock() // no full write can start, so the log keeps every line
+	err = p.Exec(context.Background(), r)
+	ws.fullWriteMu.Unlock()
+	require.NoError(t, err)
 
 	full, err := os.ReadFile(filepath.Join(dir, "run.incremental.jsonl"))
 	require.NoError(t, err)
@@ -129,7 +135,7 @@ func TestJsonSerializer_CutLogNeverLosesKicks(t *testing.T) {
 	for cut := 0; cut <= len(full); cut++ {
 		require.NoError(t, os.WriteFile(cutPath, full[:cut], 0600))
 		got := NewRun[MyOverallContext, MyJobContext]("cut", MyOverallContext{})
-		err := replayJSONLFile(cutPath, got, 1<<20)
+		err := applyLog(cutPath, got, 1<<20)
 
 		atLineEnd := cut == 0 || full[cut-1] == '\n' || full[cut] == '\n'
 		if !atLineEnd {
@@ -144,6 +150,6 @@ func TestJsonSerializer_CutLogNeverLosesKicks(t *testing.T) {
 		}
 	}
 	complete := NewRun[MyOverallContext, MyJobContext]("full", MyOverallContext{})
-	require.NoError(t, replayJSONLFile(filepath.Join(dir, "run.incremental.jsonl"), complete, 1<<20))
+	require.NoError(t, applyLog(filepath.Join(dir, "run.incremental.jsonl"), complete, 1<<20))
 	require.Len(t, complete.Jobs, kicks+1)
 }
