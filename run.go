@@ -58,10 +58,17 @@ func (r *Run[OC, JC]) Init() {
 }
 
 func (r *Run[OC, JC]) UpdateJob(j Job[JC]) {
+	r.updateJobs([]Job[JC]{j})
+}
+
+// updateJobs applies all jobs under one lock, so a snapshot sees either all of them or none.
+func (r *Run[OC, JC]) updateJobs(jobs []Job[JC]) {
 	r.m.Lock()
 	defer r.m.Unlock()
 
-	r.Jobs[j.Id] = j.UpdateLastEvent()
+	for _, j := range jobs {
+		r.Jobs[j.Id] = j.UpdateLastEvent()
+	}
 }
 
 func (r *Run[OC, JC]) AddJobWithState(jc JC, state string) {

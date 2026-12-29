@@ -10,8 +10,8 @@
 //
 // # Write Path (JobUpdate)
 //
-// Each JobUpdate appends a single JSONL line to the active .incremental.jsonl file
-// and fsyncs it for durability.
+// Each JobUpdate appends one JSONL line per job to the active .incremental.jsonl file
+// in a single write, and fsyncs it for durability.
 //
 // # Checkpoint Path (Background)
 //
@@ -442,9 +442,7 @@ func (w *JsonSerializer[OC, JC]) openAppend() error {
 	return nil
 }
 
-// JobUpdate appends one JSON object per line (hot path), all jobs in one write and one fsync, and schedules
-// an asynchronous full checkpoint when the append succeeds (coalesced with other work). scheduleCheckpoint
-// runs after [appendMu] is released so the checkpoint goroutine never blocks on the append lock.
+// JobUpdate appends one line per job to the write log and syncs it to disk.
 func (w *JsonSerializer[OC, JC]) JobUpdate(jobs ...Job[JC]) error {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -465,7 +463,7 @@ func (w *JsonSerializer[OC, JC]) JobUpdate(jobs ...Job[JC]) error {
 		w.appendMu.Unlock()
 		return errors.New("json serializer closed")
 	}
-	if _, err := w.appendFile.Write(buf.Bytes()); err != nil {
+	if err := appendOrUndo(w.appendFile, buf.Bytes()); err != nil {
 		w.appendMu.Unlock()
 		return err
 	}
@@ -476,6 +474,18 @@ func (w *JsonSerializer[OC, JC]) JobUpdate(jobs ...Job[JC]) error {
 	w.appendMu.Unlock()
 	if w.ticker == nil {
 		w.scheduleCheckpoint()
+	}
+	return nil
+}
+
+// appendOrUndo removes a partly written append, so that later appends start on a new line.
+func appendOrUndo(f *os.File, data []byte) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		return errors.Join(err, f.Truncate(info.Size()))
 	}
 	return nil
 }

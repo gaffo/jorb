@@ -374,21 +374,25 @@ func (p *Processor[AC, OC, JC]) process(ctx context.Context, r *Run[OC, JC], wg 
 func (p *Processor[AC, OC, JC]) handleReturn(r *Run[OC, JC], completedJob Return[JC]) bool {
 	p.stateStorage.runNextWaitingJob(completedJob.PriorState)
 
-	r.UpdateJob(completedJob.Job)
-	p.stateStorage.processJob(completedJob.Job)
-
+	kicked := make([]Job[JC], 0, len(completedJob.KickRequests)+1)
 	for idx, kickRequest := range completedJob.KickRequests {
-		job := Job[JC]{
+		kicked = append(kicked, Job[JC]{
 			Id:          fmt.Sprintf("%s->%d", completedJob.Job.Id, idx),
 			C:           kickRequest.C,
 			State:       kickRequest.State,
 			StateErrors: map[string][]string{},
-		}
-		r.UpdateJob(job)
+		})
+	}
+	// The parent goes last so it is never saved as done without its kicks.
+	updated := append(kicked, completedJob.Job)
+
+	r.updateJobs(updated)
+	p.stateStorage.processJob(completedJob.Job)
+	for _, job := range kicked {
 		p.stateStorage.processJob(job)
 	}
 
-	if err := p.persistAfterCompletion(r, completedJob); err != nil {
+	if err := p.serializer.JobUpdate(updated...); err != nil {
 		log.Fatalf("Error serializing, aborting now to not lose work: %v", err)
 	}
 
@@ -397,22 +401,6 @@ func (p *Processor[AC, OC, JC]) handleReturn(r *Run[OC, JC], completedJob Return
 
 func (p *Processor[AC, OC, JC]) updateStatus() {
 	p.statusListener.StatusUpdate(p.stateStorage.getStatusCounts())
-}
-
-// persistAfterCompletion appends one record per touched job; [JsonSerializer] schedules checkpoints internally after appends.
-func (p *Processor[AC, OC, JC]) persistAfterCompletion(r *Run[OC, JC], completed Return[JC]) error {
-	jobs := make([]Job[JC], 0, 1+len(completed.KickRequests))
-	for idx, kr := range completed.KickRequests {
-		jobs = append(jobs, Job[JC]{
-			Id:          fmt.Sprintf("%s->%d", completed.Job.Id, idx),
-			C:           kr.C,
-			State:       kr.State,
-			StateErrors: map[string][]string{},
-		})
-	}
-	// The parent goes last: if a crash loses any of its kicks, it is not recorded as done and kicks again.
-	jobs = append(jobs, completed.Job)
-	return p.serializer.JobUpdate(jobs...)
 }
 
 func (p *Processor[AC, OC, JC]) shutdown() {

@@ -1,10 +1,12 @@
 package jorb
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -24,7 +26,7 @@ func (s *recordingSerializer) JobUpdate(jobs ...Job[MyJobContext]) error {
 	return nil
 }
 
-func kickStates(kicks int) []State[MyAppContext, MyOverallContext, MyJobContext] {
+func kickStates(kicks int, kickedState string) []State[MyAppContext, MyOverallContext, MyJobContext] {
 	return []State[MyAppContext, MyOverallContext, MyJobContext]{
 		{
 			TriggerState: TRIGGER_STATE_NEW,
@@ -32,7 +34,7 @@ func kickStates(kicks int) []State[MyAppContext, MyOverallContext, MyJobContext]
 			Exec: func(ctx context.Context, ac MyAppContext, oc MyOverallContext, jc MyJobContext) (MyJobContext, string, []KickRequest[MyJobContext], error) {
 				var out []KickRequest[MyJobContext]
 				for i := 0; i < kicks; i++ {
-					out = append(out, KickRequest[MyJobContext]{C: MyJobContext{Count: i}, State: "child"})
+					out = append(out, KickRequest[MyJobContext]{C: MyJobContext{Count: i}, State: kickedState})
 				}
 				return jc, STATE_DONE, out, nil
 			},
@@ -54,7 +56,7 @@ func TestProcessor_PersistsParentAndKicksTogether(t *testing.T) {
 	s := &recordingSerializer{}
 	r := NewRun[MyOverallContext, MyJobContext]("kicks", MyOverallContext{})
 	r.AddJob(MyJobContext{})
-	p, err := NewProcessor(MyAppContext{}, kickStates(3), s, nil)
+	p, err := NewProcessor(MyAppContext{}, kickStates(3, "child"), s, nil)
 	require.NoError(t, err)
 	require.NoError(t, p.Exec(context.Background(), r))
 
@@ -70,31 +72,78 @@ func TestProcessor_PersistsParentAndKicksTogether(t *testing.T) {
 	}
 }
 
-// A crash can cut the log at any byte. The parent must never come back as done with kicks missing.
+func TestProcessor_SnapshotNeverShowsDoneParentWithoutKicks(t *testing.T) {
+	t.Parallel()
+
+	const parents, kicks = 20, 2000
+	r := NewRun[MyOverallContext, MyJobContext]("snapshots", MyOverallContext{})
+	for i := 0; i < parents; i++ {
+		r.AddJob(MyJobContext{})
+	}
+	p, err := NewProcessor(MyAppContext{}, kickStates(kicks, STATE_DONE), nil, nil)
+	require.NoError(t, err)
+
+	execDone := make(chan error, 1)
+	go func() { execDone <- p.Exec(context.Background(), r) }()
+
+	for running := true; running; {
+		select {
+		case err := <-execDone:
+			require.NoError(t, err)
+			running = false
+		default:
+		}
+		doneParents, children := 0, 0
+		r.m.Lock()
+		for id, job := range r.Jobs {
+			if strings.Contains(id, "->") {
+				children++
+			} else if job.State == STATE_DONE {
+				doneParents++
+			}
+		}
+		r.m.Unlock()
+		require.Equal(t, doneParents*kicks, children)
+	}
+	require.Len(t, r.Jobs, parents*(1+kicks))
+}
+
 func TestJsonSerializer_CutLogNeverLosesKicks(t *testing.T) {
 	t.Parallel()
 
+	const kicks = 3
 	dir := t.TempDir()
-	ws, _, err := NewJsonSerializer[MyOverallContext, MyJobContext](filepath.Join(dir, "run.json"))
+	ws, r, err := NewJsonSerializer[MyOverallContext, MyJobContext](filepath.Join(dir, "run.json"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ws.Close() })
-	require.NoError(t, ws.JobUpdate(
-		Job[MyJobContext]{Id: "p->0", State: "child"},
-		Job[MyJobContext]{Id: "p->1", State: "child"},
-		Job[MyJobContext]{Id: "p", State: STATE_DONE},
-	))
+	r.AddJob(MyJobContext{})
+	p, err := NewProcessor(MyAppContext{}, kickStates(kicks, STATE_DONE), ws, nil)
+	require.NoError(t, err)
+	require.NoError(t, p.Exec(context.Background(), r))
+
 	full, err := os.ReadFile(filepath.Join(dir, "run.incremental.jsonl"))
 	require.NoError(t, err)
+	require.Equal(t, kicks+1, bytes.Count(full, []byte("\n")))
 
 	cutPath := filepath.Join(dir, "cut.jsonl")
 	for cut := 0; cut <= len(full); cut++ {
 		require.NoError(t, os.WriteFile(cutPath, full[:cut], 0600))
-		r := NewRun[MyOverallContext, MyJobContext]("cut", MyOverallContext{})
-		if err := replayJSONLFile(cutPath, r, 1<<20); err != nil {
-			continue // a half-written line is reported, not loaded
+		got := NewRun[MyOverallContext, MyJobContext]("cut", MyOverallContext{})
+		err := replayJSONLFile(cutPath, got, 1<<20)
+
+		atLineEnd := cut == 0 || full[cut-1] == '\n' || full[cut] == '\n'
+		if !atLineEnd {
+			require.Error(t, err, "cut at byte %d of %d", cut, len(full))
+			continue
 		}
-		if _, done := r.Jobs["p"]; done {
-			require.Len(t, r.Jobs, 3, "cut at byte %d of %d", cut, len(full))
+		require.NoError(t, err, "cut at byte %d of %d", cut, len(full))
+		for id := range got.Jobs {
+			if !strings.Contains(id, "->") {
+				require.Len(t, got.Jobs, kicks+1, "parent restored without all its kicks, cut at byte %d", cut)
+			}
 		}
 	}
+	complete := NewRun[MyOverallContext, MyJobContext]("full", MyOverallContext{})
+	require.NoError(t, replayJSONLFile(filepath.Join(dir, "run.incremental.jsonl"), complete, 1<<20))
+	require.Len(t, complete.Jobs, kicks+1)
 }
