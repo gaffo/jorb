@@ -112,6 +112,15 @@ func (r *Run[OC, JC]) AddJob(jc JC) {
 	r.addJobWithState(jc, TRIGGER_STATE_NEW)
 }
 
+// IsEmpty reports whether the run has no jobs. After [NewJsonSerializer] that means there is no saved run to
+// resume, so the program should add its jobs.
+func (r *Run[OC, JC]) IsEmpty() bool {
+	r.m.Lock()
+	defer r.m.Unlock()
+
+	return len(r.Jobs) == 0
+}
+
 func (r *Run[OC, JC]) Equal(r2 *Run[OC, JC]) bool {
 	if r.Name != r2.Name {
 		return false

@@ -1,10 +1,12 @@
 package jorb
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func Test_addJobWithState(t *testing.T) {
@@ -40,4 +42,20 @@ func Test_addJobWithState(t *testing.T) {
 	assert.Equal(t, "other_state_2", r.Jobs[jobID].State)
 	// Job's time has been updated
 	assert.NotEqual(t, originalTime, r.Jobs[jobID].LastUpdate)
+}
+
+func TestRun_IsEmpty(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "run.json")
+	serializer, run, err := NewJsonSerializer[MyOverallContext, MyJobContext](path)
+	require.NoError(t, err)
+	require.True(t, run.IsEmpty())
+	run.AddJob(MyJobContext{})
+	require.False(t, run.IsEmpty())
+	require.NoError(t, serializer.Close())
+
+	serializer, run, err = NewJsonSerializer[MyOverallContext, MyJobContext](path)
+	require.NoError(t, err)
+	require.False(t, run.IsEmpty(), "a saved run is resumed, not filled again")
+	require.NoError(t, serializer.Close())
 }

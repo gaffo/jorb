@@ -71,7 +71,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	if len(run.Jobs) == 0 {
+	if run.IsEmpty() {
 		for i := 0; i < 100; i++ {
 			run.AddJob(jc{})
 		}

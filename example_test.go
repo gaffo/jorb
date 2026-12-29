@@ -15,15 +15,13 @@ const (
 	stateFetch  = "fetch"
 	stateListed = "listed"
 	stateDone   = "done"
-	stateFailed = "failed"
 )
 
 type app struct{}
 type overall struct{ Greeting string }
 type job struct {
-	Name     string
-	Message  string
-	Attempts int
+	Name    string
+	Message string
 }
 
 // A two-step workflow: every job is greeted, then lands in a terminal state.
@@ -67,8 +65,7 @@ func ExampleProcessor() {
 }
 
 // Fan-out: a job returns KickRequests to spawn child jobs, here one per page
-// of a listing. Children get IDs of the form "<parent id>-><n>", with n counted
-// from 0 on every return, so a job should return kicks from only one step.
+// of a listing. Kicked jobs get IDs like "<parent id>->0" and "<parent id>->1".
 func ExampleKickRequest() {
 	states := []jorb.State[app, overall, job]{
 		{
@@ -125,10 +122,11 @@ func ExampleKickRequest() {
 // service answers 429 and send the job back to the same state to retry. The
 // AIMD limiter lowers its rate on backoff and climbs back while calls succeed.
 func ExampleAIMDRateLimiter() {
-	const maxAttempts = 5
-	// callAPI stands in for an API that turns away each job's first call.
-	callAPI := func(attempt int) error {
-		if attempt == 1 {
+	// callAPI stands in for an API that turns away the first call.
+	calls := 0
+	callAPI := func() error {
+		calls++
+		if calls == 1 {
 			return errors.New("429 too many requests")
 		}
 		return nil
@@ -140,26 +138,18 @@ func ExampleAIMDRateLimiter() {
 			Concurrency:  1,
 			RateLimit:    jorb.NewAIMDRateLimiter(50, 1, 100), // start, min, max requests per second
 			Exec: func(ctx context.Context, _ app, _ overall, jc job) (job, string, []jorb.KickRequest[job], error) {
-				jc.Attempts++
-				err := callAPI(jc.Attempts)
-				switch {
-				case err == nil:
-					jc.Message = fmt.Sprintf("ok after %d attempts", jc.Attempts)
-					return jc, stateDone, nil, nil
-				case jc.Attempts >= maxAttempts:
-					return jc, stateFailed, nil, &jorb.RateLimitError{Err: err}
-				default:
+				if err := callAPI(); err != nil {
 					return jc, jorb.TRIGGER_STATE_NEW, nil, &jorb.RateLimitError{Err: err}
 				}
+				jc.Message = "ok"
+				return jc, stateDone, nil, nil
 			},
 		},
 		{TriggerState: stateDone, Terminal: true},
-		{TriggerState: stateFailed, Terminal: true},
 	}
 
 	run := jorb.NewRun[overall, job]("api", overall{})
 	run.AddJob(job{Name: "a"})
-	run.AddJob(job{Name: "b"})
 
 	p, err := jorb.NewProcessor(app{}, states, &jorb.NilSerializer[overall, job]{}, &jorb.NilStatusListener{})
 	if err != nil {
@@ -176,6 +166,5 @@ func ExampleAIMDRateLimiter() {
 	sort.Strings(out)
 	fmt.Println(strings.Join(out, "\n"))
 	// Output:
-	// a done: ok after 2 attempts (errors: [rate limit exceeded: 429 too many requests])
-	// b done: ok after 2 attempts (errors: [rate limit exceeded: 429 too many requests])
+	// a done: ok (errors: [rate limit exceeded: 429 too many requests])
 }

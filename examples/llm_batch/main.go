@@ -1,31 +1,38 @@
 // Command llm_batch sends 1000 prompts to an LLM and collects the answers. It
-// slows down when the API returns 429, retries temporary errors, and saves its
-// progress, so you can stop it with Ctrl-C and run it again to finish the rest.
+// finds the API's rate limit by itself and saves its progress, so you can stop
+// it with Ctrl-C and run it again to finish the rest.
 //
 //	go run ./examples/llm_batch
 //
-// It writes the answers to llm_batch.answers.json when it stops. To start a new
-// run instead of resuming, delete the saved one:
+// It writes the answers to llm_batch.answers.json when it stops.
 //
-//	find . -maxdepth 1 -name 'llm_batch.state.*' -delete
+// Some prompts fail with an error the program doesn't know. Those jobs end in
+// the state run-prompt-unknown-error. To run them again, change their state back
+// to "new" in llm_batch.state.json with a text editor, sed or an AI, and start
+// the program again. If the program crashed or was killed, run this first, so
+// that the file has everything that was saved:
+//
+//	go run ./examples/llm_batch --recover
+//
+// To start over:
+//
+//	rm -rf llm_batch.state.*
 //
 // The model is a fake, so this runs offline. To use a real one, replace
-// fakeModel with a client for your provider, and return errRateLimited and
-// errOverloaded for its 429 and 503 responses.
+// fakeModel with a client for your provider.
 package main
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"log"
 	"log/slog"
 	"math/rand"
 	"os"
-	"os/signal"
 	"sort"
-	"syscall"
 	"time"
 
 	"github.com/gaffo/jorb"
@@ -35,26 +42,21 @@ import (
 const (
 	stateFile   = "llm_batch.state.json"
 	answersFile = "llm_batch.answers.json"
-	maxAttempts = 5
 )
 
-// Every job starts in jorb.TRIGGER_STATE_NEW and ends in one of these.
+// Every job starts in jorb.TRIGGER_STATE_NEW and ends in one of these. The ones for errors are named after
+// the step and what went wrong in it.
 const (
-	stateDone     = "done"
-	stateFailed   = "failed"    // still a temporary error after maxAttempts tries
-	stateError    = "error"     // an error that trying again won't fix, such as a rejected prompt
-	stateTimedOut = "timed-out" // a call took too long
-)
-
-// Temporary errors: the same prompt can work a moment later.
-var (
-	errRateLimited = errors.New("429 too many requests")
-	errOverloaded  = errors.New("503 overloaded")
+	stateDone                  = "done"
+	stateRunPromptTimeout      = "run-prompt-timeout"
+	stateRunPromptUnknownError = "run-prompt-unknown-error"
 )
 
 // Model is the LLM client.
 type Model interface {
-	RunPrompt(ctx context.Context, systemPrompt, prompt string) (string, error)
+	// RunPrompt returns the model's answer. If it fails, retryable says whether the same prompt can work
+	// later, which is the case when the API's rate limit was hit.
+	RunPrompt(ctx context.Context, systemPrompt, prompt string) (answer string, retryable bool, err error)
 }
 
 // App holds the clients the jobs share. It is not saved.
@@ -67,49 +69,66 @@ type Overall struct {
 	SystemPrompt string
 }
 
-// Job holds one prompt, its answer, and how often it was tried. It is saved after every try.
+// Job holds one prompt and its answer. It is saved after every step.
 type Job struct {
-	ID       int
-	Prompt   string
-	Answer   string
-	Attempts int
+	ID     int
+	Prompt string
+	Answer string
 }
 
 func main() {
+	recoverOnly := flag.Bool("recover", false, "bring the state file up to date after a crash, then exit")
+	flag.Parse()
+
 	// jorb logs several lines per job at Info level. Only show warnings and errors.
 	slog.SetLogLoggerLevel(slog.LevelWarn)
 
-	// Ctrl-C cancels ctx, which makes Exec return.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// The first Ctrl-C cancels ctx, which makes Exec return. A second one ends the program at once.
+	ctx, stop := jorb.ContextWithSignals(context.Background())
 	defer stop()
 
 	states := []jorb.State[App, Overall, Job]{
 		{
+			// The jobs this entry is for: the ones whose state is "new", which is where every job starts.
 			TriggerState: jorb.TRIGGER_STATE_NEW,
-			Exec:         runPrompt,
-			Concurrency:  32,
-			// Start at 20 calls per second and find the API's real limit from there, between 1 and 200.
+			// The function that does the work. It is called once per job, and again each time it sends the
+			// job back to this state.
+			Exec: runPrompt,
+			// How many jobs can be in this step at the same time.
+			Concurrency: 32,
+			// How many calls per second all those jobs make together. This limiter starts at 20 and finds
+			// the API's real limit from there, but stays between 1 and 200.
 			RateLimit: jorb.NewAIMDRateLimiter(20, 1, 200),
-			Timeout:   &jorb.Timeout{Duration: time.Minute, FailState: stateTimedOut},
+			// How long one call may take, and the state for jobs that take longer.
+			Timeout: &jorb.Timeout{Duration: time.Minute, FailState: stateRunPromptTimeout},
 		},
+		// A terminal state is where a job stops. It needs no Exec, because its jobs are not run any more, and
+		// the run is finished once every job is in a terminal state.
 		{TriggerState: stateDone, Terminal: true},
-		{TriggerState: stateFailed, Terminal: true},
-		{TriggerState: stateError, Terminal: true},
-		{TriggerState: stateTimedOut, Terminal: true},
+		// Errors get their own terminal states, so you can see what went wrong and move those jobs back later.
+		{TriggerState: stateRunPromptTimeout, Terminal: true},
+		{TriggerState: stateRunPromptUnknownError, Terminal: true},
 	}
 
-	// If there is no state file, this is a new run. If there is one, resume the run saved in it.
-	_, err := os.Stat(stateFile)
-	newRun := errors.Is(err, os.ErrNotExist)
-
-	// The serializer saves the run as it goes. The run it returns is the saved one, or an empty one.
+	// The serializer saves the run as it goes. The run it returns is the one saved in the state file, or an
+	// empty one if there is no such file.
 	serializer, run, err := jorb.NewJsonSerializer[Overall, Job](stateFile)
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	// Only a new run needs its jobs added. A saved run already has them, finished or not.
-	if newRun {
+	// Loading the run also reads the updates that a crash left in the logs next to the state file. Close
+	// writes everything to the state file, so after this it is safe to edit.
+	if *recoverOnly {
+		if err := serializer.Close(); err != nil {
+			log.Fatal(err)
+		}
+		printCounts(run)
+		return
+	}
+
+	// An empty run is a new one, so add its jobs. Otherwise this resumes a saved run, which has them already.
+	if run.IsEmpty() {
 		run.Name = "llm-batch"
 		run.Overall = Overall{SystemPrompt: "Answer in one sentence."}
 		for i := 0; i < 1000; i++ {
@@ -123,12 +142,15 @@ func main() {
 	}
 
 	// Exec returns when every job is in a terminal state, or early if ctx is canceled.
-	// Close the serializer after that, never while Exec is running.
 	execErr := p.Exec(ctx, run)
+
+	// Write the whole run to the state file. Only do this once Exec has returned, never while it is running.
 	if err := serializer.Close(); err != nil {
 		log.Fatal(err)
 	}
 
+	// Every answer is in the run, so make the output file from that in one go, instead of having the jobs
+	// write to it while they run.
 	if err := writeAnswers(run); err != nil {
 		log.Fatal(err)
 	}
@@ -139,29 +161,26 @@ func main() {
 }
 
 // runPrompt sends one job's prompt to the model, and picks the job's next state from how the call went.
-//
-// Every call counts as an attempt, including the ones the API turns away with a 429. jorb records each
-// returned error on the job, so the state file shows what went wrong on every try.
+// jorb records the returned error on the job, so you can find it in the state file.
 func runPrompt(ctx context.Context, app App, overall Overall, job Job) (Job, string, []jorb.KickRequest[Job], error) {
-	job.Attempts++
-	answer, err := app.Model.RunPrompt(ctx, overall.SystemPrompt, job.Prompt)
-	if err == nil {
-		job.Answer = answer
-		return job, stateDone, nil, nil
+	answer, retryable, err := app.Model.RunPrompt(ctx, overall.SystemPrompt, job.Prompt)
+
+	// We hit the API's rate limit. RateLimitError makes the rate limiter slow down for all jobs, and
+	// returning the same state sends this job back to try again.
+	if err != nil && retryable {
+		return job, jorb.TRIGGER_STATE_NEW, nil, &jorb.RateLimitError{Err: err}
 	}
 
-	rateLimited := errors.Is(err, errRateLimited)
-	if !rateLimited && !errors.Is(err, errOverloaded) {
-		return job, stateError, nil, err
+	// Best practice: stop a job that hits an error you don't know, in a terminal state made for that error.
+	// You usually develop a jorb program while it is working through the jobs, and new errors are normal.
+	// This way the other jobs keep going while you look into it. Once you have fixed the program, edit the
+	// state file to move the jobs in this state back to "new".
+	if err != nil {
+		return job, stateRunPromptUnknownError, nil, err
 	}
-	if rateLimited {
-		// This error type tells the rate limiter to slow down the calls of all jobs.
-		err = &jorb.RateLimitError{Err: err}
-	}
-	if job.Attempts >= maxAttempts {
-		return job, stateFailed, nil, err
-	}
-	return job, jorb.TRIGGER_STATE_NEW, nil, err // back to the same state, to try again
+
+	job.Answer = answer
+	return job, stateDone, nil, nil
 }
 
 // writeAnswers writes the finished jobs to answersFile in ID order, replacing any earlier version.
@@ -195,23 +214,23 @@ func printCounts(run *jorb.Run[Overall, Job]) {
 	fmt.Println(counts)
 }
 
-// fakeModel acts like an LLM API that takes about 50ms per call, allows 60 calls per second, and is
-// overloaded for 1 call in 100.
+// fakeModel acts like an LLM API that takes about 50ms per call, allows 60 calls per second, and fails 1 call
+// in 200 for a reason the program doesn't know.
 type fakeModel struct{ limit *rate.Limiter }
 
 func newFakeModel() fakeModel { return fakeModel{limit: rate.NewLimiter(60, 10)} }
 
-func (m fakeModel) RunPrompt(ctx context.Context, systemPrompt, prompt string) (string, error) {
+func (m fakeModel) RunPrompt(ctx context.Context, systemPrompt, prompt string) (answer string, retryable bool, err error) {
 	if !m.limit.Allow() {
-		return "", errRateLimited
+		return "", true, errors.New("429 too many requests")
 	}
 	select {
 	case <-ctx.Done():
-		return "", ctx.Err()
+		return "", false, ctx.Err()
 	case <-time.After(time.Duration(25+rand.Intn(50)) * time.Millisecond):
 	}
-	if rand.Float64() < 0.01 {
-		return "", errOverloaded
+	if rand.Float64() < 0.005 {
+		return "", false, errors.New("the model returned something unexpected")
 	}
-	return "answer to: " + prompt, nil
+	return "answer to: " + prompt, false, nil
 }
