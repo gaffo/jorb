@@ -2,6 +2,7 @@ package jorb
 
 import (
 	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"reflect"
@@ -18,6 +19,11 @@ type Run[OC any, JC any] struct {
 	Overall OC                 // Overall overall state that is usful to all jobs, basically context for the overall batch
 	m       sync.Mutex         // Mutex used for indexing operations
 	running bool               // True while a Processor is executing this run; guarded by m
+
+	// encoded holds the JSON of every job, made while no Exec was running it. A full write uses this, because Exec may
+	// be changing the job itself, and reading it then could crash or save half a change. It is nil if the run didn't
+	// come from a [JsonSerializer]. Guarded by m.
+	encoded map[string]json.RawMessage
 }
 
 const addJobDuringRunMessage = "jorb: AddJob/AddJobWithState called while the run is executing; return a KickRequest from Exec instead"
@@ -26,6 +32,34 @@ func (r *Run[OC, JC]) setRunning(running bool) {
 	r.m.Lock()
 	defer r.m.Unlock()
 	r.running = running
+}
+
+// startRunning marks the run as executing. Before that it turns every job into JSON, which is not safe any more once an
+// Exec is running.
+func (r *Run[OC, JC]) startRunning() error {
+	r.m.Lock()
+	defer r.m.Unlock()
+	if r.encoded != nil {
+		if err := r.encodeJobs(); err != nil {
+			return err
+		}
+	}
+	r.running = true
+	return nil
+}
+
+// encodeJobs turns every job into JSON as it is now. The caller must hold m, and no Exec may be running.
+func (r *Run[OC, JC]) encodeJobs() error {
+	encoded := make(map[string]json.RawMessage, len(r.Jobs))
+	for id, job := range r.Jobs {
+		data, err := encodeJob(job)
+		if err != nil {
+			return err
+		}
+		encoded[id] = data
+	}
+	r.encoded = encoded
+	return nil
 }
 
 // NewRun creates a new Run instance with the given name and overall context
@@ -54,14 +88,14 @@ func generateJobID() string {
 	return fmt.Sprintf("%08x", uint32(b[0])<<24|uint32(b[1])<<16|uint32(b[2])<<8|uint32(b[3]))
 }
 
+// Init sets LastUpdate to now on every job that has none. It is called when a run is created or loaded.
 func (r *Run[OC, JC]) Init() {
 	r.m.Lock()
 	defer r.m.Unlock()
 
-	for _, j := range r.Jobs {
-		// if it doesn't have a last event, give it one
+	for id, j := range r.Jobs {
 		if j.LastUpdate == nil {
-			j.UpdateLastEvent()
+			r.Jobs[id] = j.UpdateLastEvent()
 		}
 	}
 }
@@ -72,16 +106,15 @@ func (r *Run[OC, JC]) UpdateJob(j Job[JC]) {
 	r.updateJobs([]Job[JC]{j})
 }
 
-// updateJobs does the same as UpdateJob for several jobs that belong together, such as a job and its kicks.
-//
-// It holds the lock for the whole list because a checkpoint can copy the run at any moment. Locking for each
-// job separately would let a checkpoint save a finished job without the jobs it kicked.
+// updateJobs does the same as UpdateJob for several jobs at once, such as a job and its kicks. It also sets LastUpdate
+// in the given list, because the caller saves the jobs from there.
 func (r *Run[OC, JC]) updateJobs(jobs []Job[JC]) {
 	r.m.Lock()
 	defer r.m.Unlock()
 
-	for _, j := range jobs {
-		r.Jobs[j.Id] = j.UpdateLastEvent()
+	for i, j := range jobs {
+		jobs[i] = j.UpdateLastEvent()
+		r.Jobs[j.Id] = jobs[i]
 	}
 }
 
