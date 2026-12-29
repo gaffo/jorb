@@ -21,7 +21,8 @@ type Run[OC any, JC any] struct {
 	running bool               // True while a Processor is executing this run; guarded by m
 
 	// encoded holds the JSON of every job as of its last update, or from just before Exec started if it has had
-	// none since. The state file is written from it, without reading jobs that are running. It is nil for a run that didn't come from a [JsonSerializer]. Guarded by m.
+	// none since. The state file is written from it, without reading jobs that are running. It is nil for a run
+	// that didn't come from a [JsonSerializer]. Guarded by m.
 	encoded map[string]json.RawMessage
 }
 
