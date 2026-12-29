@@ -42,12 +42,12 @@ func crashStates(ran func(name string, times int)) []State[MyAppContext, MyOvera
 	}
 }
 
-// slowFullWrites makes a full write take several JobUpdate calls. Each call makes only one of the changes to the files,
-// so jobs are saved between all of them. It calls onChange whenever the files have changed, with the jobs that were
+// slowFullWrites makes a full write take several JobUpdate calls. Each of them does only one of the calls in saveRun, so
+// jobs are saved between all of those. It calls onChange whenever the files have changed, with the jobs that were
 // just saved.
 type slowFullWrites struct {
 	*JsonSerializer[MyOverallContext, crashJC]
-	todo     []func() error // the changes that the running full write still has to make
+	todo     []func() error // the calls that the running full write still has to do
 	onChange func(saved []Job[crashJC])
 }
 
@@ -63,7 +63,7 @@ func (s *slowFullWrites) JobUpdate(jobs ...Job[crashJC]) error {
 		if err != nil {
 			return err
 		}
-		s.todo = s.fullWriteChanges(snap, s.oldLogPath)
+		s.todo = saveRunCalls(s.JsonSerializer, snap, s.oldLogPath)
 	} else {
 		if err := s.todo[0](); err != nil {
 			return err

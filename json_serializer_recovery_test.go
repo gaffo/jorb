@@ -138,6 +138,18 @@ func TestNewJsonSerializer_StartsFromLeftoverFiles(t *testing.T) {
 	}
 }
 
+// saveRunCalls returns the calls that saveRun makes, with one for each log, so that a test can stop between them.
+func saveRunCalls[OC, JC any](w *JsonSerializer[OC, JC], snap *savedRun[OC], logs ...string) []func() error {
+	calls := []func() error{
+		func() error { return w.writeTmpFile(snap) },
+		w.renameTmpFile,
+	}
+	for _, log := range logs {
+		calls = append(calls, func() error { return deleteLogs(log) })
+	}
+	return calls
+}
+
 // A start changes files one after the other, and the program can be killed between any two of them. This stops a start
 // after each of its changes, does the same to the next start, and then opens the run. It must always be the same.
 func TestNewJsonSerializer_SameRunIfStartsAreKilled(t *testing.T) {
@@ -154,14 +166,34 @@ func TestNewJsonSerializer_SameRunIfStartsAreKilled(t *testing.T) {
 		{"deleting the old log", []string{currentLog, stateFile}, `"Count":7`},
 		{"deleting the current log", []string{stateFile}, `"Count":7`},
 	}
-	// start makes only the first n changes. It returns how many there are.
+	// start does what openRun does, but stops after n changes. It returns how many there are.
 	start := func(dir string, n int) int {
 		w := newSerializerFor[MyOverallContext, MyJobContext](filepath.Join(dir, stateFile))
-		changes, err := w.loadRun()
+		logs, err := w.leftoverLogs()
 		require.NoError(t, err)
-		require.NoError(t, makeChanges(changes[:min(n, len(changes))]))
-		return len(changes)
+		if len(logs) == 0 {
+			return 0
+		}
+		w.run, _, err = w.readRun(logs)
+		require.NoError(t, err)
+		snap, err := w.snapshotRun()
+		require.NoError(t, err)
+		calls := saveRunCalls(w, snap, logs...)
+		for _, call := range calls[:min(n, len(calls))] {
+			require.NoError(t, call())
+		}
+		return len(calls)
 	}
+
+	// All calls together must do the same as the real start, or this test checks something else.
+	stopped, real := t.TempDir(), t.TempDir()
+	putFiles(t, stopped, before)
+	putFiles(t, real, before)
+	start(stopped, len(stopAfter)-1)
+	_, err := openRun(real)
+	require.NoError(t, err)
+	requireSameFiles(t, real, stopped)
+
 	for first, want := range stopAfter {
 		for second := range stopAfter {
 			dir := t.TempDir()
