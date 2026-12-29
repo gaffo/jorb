@@ -310,6 +310,8 @@ func (p *Processor[AC, OC, JC]) Exec(ctx context.Context, r *Run[OC, JC]) error 
 		return nil
 	}
 
+	r.setNextKicks()
+
 	// create the workers
 	for _, s := range p.stateStorage.states {
 		// Terminal states don't need to recieve jobs, they're just done
@@ -385,19 +387,19 @@ func (p *Processor[AC, OC, JC]) process(ctx context.Context, r *Run[OC, JC], wg 
 func (p *Processor[AC, OC, JC]) handleReturn(r *Run[OC, JC], completedJob Return[JC]) bool {
 	p.stateStorage.runNextWaitingJob(completedJob.PriorState)
 
-	// Kicked jobs are named after their parent and numbered in order, counting every job the parent has ever
-	// kicked. The count is saved with the parent, so a parent that runs again after a crash gives its kicks the
-	// same names and adds no duplicate entries to the run. Kicks that were already saved can run as well as the
-	// new ones.
+	// Kicked jobs are named <parent>->0, <parent>->1 and so on, across all the parent's states. If the program dies
+	// before the parent is saved, its Exec runs again and its kicks get the same names. A kick that was already saved
+	// may then run twice.
 	kicked := make([]Job[JC], 0, len(completedJob.KickRequests)+1)
 	for _, kickRequest := range completedJob.KickRequests {
 		kicked = append(kicked, Job[JC]{
-			Id:          fmt.Sprintf("%s->%d", completedJob.Job.Id, completedJob.Job.KickCount),
+			Id:          fmt.Sprintf("%s->%d", completedJob.Job.Id, completedJob.Job.NextKick-1),
 			C:           kickRequest.C,
 			State:       kickRequest.State,
 			StateErrors: map[string][]string{},
+			NextKick:    1,
 		})
-		completedJob.Job.KickCount++
+		completedJob.Job.NextKick++
 	}
 	// The parent goes last because a crash can cut the log short. If any kick is missing, so is the parent's
 	// new state, and on restart the parent runs again and kicks them all.
