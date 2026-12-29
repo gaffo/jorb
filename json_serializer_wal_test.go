@@ -351,20 +351,25 @@ func TestJsonSerializer_SecondCloseWaitsForTheFirst(t *testing.T) {
 	}
 }
 
-func TestJsonSerializer_FolderNameWithPatternCharacters(t *testing.T) {
+// v0.0.18 looked for old logs with filepath.Glob, which missed them when the path had characters like [ in it.
+func TestJsonSerializer_FindsOldLogWhenPathHasPatternCharacters(t *testing.T) {
 	t.Parallel()
-	dir := filepath.Join(t.TempDir(), "run[1]*?")
-	require.NoError(t, os.Mkdir(dir, 0700))
-	cp := filepath.Join(dir, "state.json")
-	require.NoError(t, os.WriteFile(cp, []byte(`{"Name":"n","Jobs":{},"Overall":{}}`), 0600))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "state.incremental.sealed.000001.jsonl"),
-		[]byte(`{"v":1,"op":"job","job":{"Id":"a","State":"s","C":{"Count":1}}}`+"\n"), 0600))
-	for i := 0; i < 2; i++ {
-		ws, run, err := NewJsonSerializer[MyOverallContext, MyJobContext](cp)
-		require.NoError(t, err)
-		require.Contains(t, run.Jobs, "a", "open %d", i+1)
-		require.Empty(t, logFiles(t, dir))
-		require.NoError(t, ws.Close())
+	for _, name := range []string{"run[1].json", "run[1]*?/state.json"} {
+		t.Run(name, func(t *testing.T) {
+			cp := filepath.Join(t.TempDir(), name)
+			dir := filepath.Dir(cp)
+			require.NoError(t, os.MkdirAll(dir, 0700))
+			require.NoError(t, os.WriteFile(cp, []byte(`{"Name":"n","Jobs":{},"Overall":{}}`), 0600))
+			require.NoError(t, os.WriteFile(strings.TrimSuffix(cp, ".json")+".incremental.sealed.000001.jsonl",
+				[]byte(`{"v":1,"op":"job","job":{"Id":"a","State":"s","C":{"Count":1}}}`+"\n"), 0600))
+			for i := 0; i < 2; i++ {
+				ws, run, err := NewJsonSerializer[MyOverallContext, MyJobContext](cp)
+				require.NoError(t, err)
+				require.Contains(t, run.Jobs, "a", "open %d", i+1)
+				require.Empty(t, logFiles(t, dir))
+				require.NoError(t, ws.Close())
+			}
+		})
 	}
 }
 
@@ -473,9 +478,11 @@ type slowLog struct {
 	saved sync.Map
 }
 
-func (s *slowLog) JobUpdate(job Job[MyJobContext]) error {
+func (s *slowLog) JobUpdate(jobs ...Job[MyJobContext]) error {
 	time.Sleep(10 * time.Millisecond)
-	s.saved.Store(job.C.Name+"/"+job.State, true)
+	for _, job := range jobs {
+		s.saved.Store(job.C.Name+"/"+job.State, true)
+	}
 	return nil
 }
 

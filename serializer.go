@@ -3,15 +3,22 @@ package jorb
 // Serializer is how [Processor] records job updates between checkpoints. [JsonSerializer] implements it
 // with append-only JSONL; checkpoints are scheduled internally.
 type Serializer[OC any, JC any] interface {
-	JobUpdate(job Job[JC]) error
+	// JobUpdate saves the current state of one or more jobs. The processor calls it each time a job finishes
+	// a state, passing the jobs it kicked followed by the job itself.
+	//
+	// Jobs must be saved in the order given. If saving is interrupted, a later job must not be kept without
+	// the earlier ones, otherwise a job could be restored as done with its kicks missing.
+	//
+	// An error means the update may not have been saved, and the processor exits when it gets one.
+	JobUpdate(jobs ...Job[JC]) error
 	Deserialize() (*Run[OC, JC], error)
 }
 
 // NilSerializer is a no-op [Serializer]: it does not persist to disk.
 type NilSerializer[OC any, JC any] struct{}
 
-func (n *NilSerializer[OC, JC]) JobUpdate(job Job[JC]) error {
-	_ = job
+// JobUpdate does nothing and never fails.
+func (n *NilSerializer[OC, JC]) JobUpdate(jobs ...Job[JC]) error {
 	return nil
 }
 

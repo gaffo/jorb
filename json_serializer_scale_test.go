@@ -56,12 +56,16 @@ type ackSerializer struct {
 	*JsonSerializer[MyOverallContext, scaleJC]
 }
 
-func (s ackSerializer) JobUpdate(job Job[scaleJC]) error {
-	if err := s.JsonSerializer.JobUpdate(job); err != nil {
+func (s ackSerializer) JobUpdate(jobs ...Job[scaleJC]) error {
+	if err := s.JsonSerializer.JobUpdate(jobs...); err != nil {
 		return err
 	}
-	_, err := fmt.Printf("ack %s %d\n", job.Id, job.C.Steps)
-	return err
+	for _, job := range jobs {
+		if _, err := fmt.Printf("ack %s %d\n", job.Id, job.C.Steps); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // TestKillChild is the process that the tests below start and kill.

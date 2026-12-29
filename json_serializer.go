@@ -251,34 +251,40 @@ func (w *JsonSerializer[OC, JC]) openAppendIfNotOpen() error {
 	return nil
 }
 
-// JobUpdate saves one changed job. The [Processor] calls it each time a job finishes a step, before the job's
-// next step starts.
+// JobUpdate saves one or more changed jobs. The [Processor] calls it each time a job finishes a step, before
+// the job's next step starts, passing the jobs it kicked followed by the job itself.
 //
-// It adds the job to the log and returns without waiting for the state file. If no full write is running, it
-// also starts one in the background, so while jobs keep finishing the state file is rewritten over and over
-// and the logs stay short.
+// It adds the jobs to the log, in the order given, and returns without waiting for the state file. If no full
+// write is running, it also starts one in the background, so while jobs keep finishing the state file is
+// rewritten over and over and the logs stay short.
 //
 // An error means saving has stopped for good: this and every later call fails, and the caller must stop
 // running jobs, because their progress can't be saved. A background full write has no caller to report to, so
 // its error comes back from the next call here, or from Close.
-func (w *JsonSerializer[OC, JC]) JobUpdate(job Job[JC]) error {
+func (w *JsonSerializer[OC, JC]) JobUpdate(jobs ...Job[JC]) error {
 	w.appendMu.Lock()
 	defer w.appendMu.Unlock()
 	if w.stopErr != nil {
 		return w.stopErr
 	}
 
-	// Add the job to the log. From here on it survives this program being killed.
+	// Add the jobs to the log in one write. From here on they survive this program being killed.
 	if err := w.openAppendIfNotOpen(); err != nil {
 		return w.stop(fmt.Errorf("open log: %w", err))
 	}
-	enc := json.NewEncoder(w.appendFile)
+	var lines bytes.Buffer
+	enc := json.NewEncoder(&lines)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(jsonlRecord[JC]{V: jsonlRecordVersion, Op: "job", Job: job}); err != nil {
+	for _, job := range jobs {
+		if err := enc.Encode(jsonlRecord[JC]{V: jsonlRecordVersion, Op: "job", Job: job}); err != nil {
+			return w.stop(fmt.Errorf("write job %s to log: %w", job.Id, err))
+		}
+	}
+	if err := appendOrUndo(w.appendFile, lines.Bytes()); err != nil {
 		return w.stop(fmt.Errorf("write to log: %w", err))
 	}
 
-	// ckMu is taken while a full write is running. Leave that write to finish: this job is in the log, and the
+	// ckMu is taken while a full write is running. Leave that write to finish: the jobs are in the log, and the
 	// first update after it finishes starts the next one.
 	if !w.ckMu.TryLock() {
 		return nil
@@ -297,6 +303,20 @@ func (w *JsonSerializer[OC, JC]) JobUpdate(job Job[JC]) error {
 		defer w.ckMu.Unlock()
 		_ = w.finishCheckpoint(snap) // it also records the error, for the next call to return
 	}()
+	return nil
+}
+
+// appendOrUndo writes data to the end of the log. If the write fails, on a full disk for example, it cuts the
+// file back to the size it had before. Otherwise the log could end in half a line, and the next start could not
+// read it.
+func appendOrUndo(f *os.File, data []byte) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		return errors.Join(err, f.Truncate(info.Size()))
+	}
 	return nil
 }
 
