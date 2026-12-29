@@ -111,7 +111,7 @@ func TestJsonSerializer_CloseFinalCheckpointClearsSealedSegments(t *testing.T) {
 }
 
 // TestJsonSerializer_JobUpdateMeanLatencyBudget checks hot-path JobUpdate stays within a practical
-// ceiling for a medium-sized run (SyncAppend on).
+// ceiling for a medium-sized run.
 func TestJsonSerializer_JobUpdateMeanLatencyBudget(t *testing.T) {
 	if testing.Short() {
 		t.Skip("mean latency; run without -short")

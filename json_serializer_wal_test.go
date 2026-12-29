@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -75,10 +76,25 @@ func waitForFullWrite[OC, JC any](ws *JsonSerializer[OC, JC]) {
 	defer ws.ckMu.Unlock()
 }
 
+func logFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	var logs []string
+	for _, name := range dirNames(t, dir) {
+		if strings.HasSuffix(name, ".jsonl") {
+			logs = append(logs, name)
+		}
+	}
+	return logs
+}
+
 func oldLogs(t *testing.T, dir string) []string {
 	t.Helper()
-	old, err := filepath.Glob(filepath.Join(dir, "*.sealed.*"))
-	require.NoError(t, err)
+	var old []string
+	for _, name := range logFiles(t, dir) {
+		if strings.Contains(name, ".sealed.") {
+			old = append(old, name)
+		}
+	}
 	return old
 }
 
@@ -121,7 +137,7 @@ func TestJsonSerializer_KilledDuringFirstFullWriteStartsEmpty(t *testing.T) {
 	ws2, run2, err := NewJsonSerializer[MyOverallContext, gatedJC](filepath.Join(crashed, "state.json"))
 	require.NoError(t, err)
 	require.Empty(t, run2.Jobs, "the log only has some of the jobs, so it must not be taken for the run")
-	require.Empty(t, dirNames(t, crashed), "leftovers of a run that can't be resumed must be deleted")
+	require.Empty(t, logFiles(t, crashed), "logs of a run that can't be resumed must be deleted")
 	require.NoError(t, ws2.Close())
 
 	close(g.release)
@@ -231,6 +247,37 @@ func TestJsonSerializer_FailedFullWriteStopsSaving(t *testing.T) {
 	}
 }
 
+// The old log must outlive the full write that replaces it: until the new state file is in place, the log is
+// the only copy of its updates.
+func TestJsonSerializer_OldLogIsKeptUntilStateFileIsReplaced(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cp := filepath.Join(dir, "state.json")
+	ws, run, err := NewJsonSerializer[MyOverallContext, MyJobContext](cp)
+	require.NoError(t, err)
+	run.UpdateJob(walJob("a", 1))
+	require.NoError(t, ws.CheckpointSync())
+	saved, err := os.ReadFile(cp)
+	require.NoError(t, err)
+
+	// A folder in place of the state file lets the .tmp file be written but makes the rename fail.
+	require.NoError(t, os.Remove(cp))
+	require.NoError(t, os.Mkdir(cp, 0700))
+	run.UpdateJob(walJob("a", 2))
+	require.NoError(t, ws.JobUpdate(run.Jobs["a"]))
+	waitForFullWrite(ws)
+	require.FileExists(t, cp+".tmp", "the write must have got as far as the rename")
+	require.Error(t, ws.Close())
+	require.Len(t, oldLogs(t, dir), 1)
+
+	// With the previous state file back, the update comes from the log.
+	require.NoError(t, os.Remove(cp))
+	require.NoError(t, os.WriteFile(cp, saved, 0600))
+	_, run2, err := NewJsonSerializer[MyOverallContext, MyJobContext](cp)
+	require.NoError(t, err)
+	require.Equal(t, 2, run2.Jobs["a"].C.Count)
+}
+
 func TestJsonSerializer_FailedLogWriteStopsSaving(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -259,6 +306,86 @@ func TestJsonSerializer_WritesFailAfterClose(t *testing.T) {
 	require.NoError(t, ws.Close())
 	require.ErrorIs(t, ws.JobUpdate(run.Jobs["a"]), errSerializerClosed)
 	require.ErrorIs(t, ws.CheckpointSync(), errSerializerClosed)
+}
+
+// A signal handler and a deferred Close can both call Close. Neither may return before the run is saved.
+func TestJsonSerializer_SecondCloseWaitsForTheFirst(t *testing.T) {
+	t.Parallel()
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprint("fail=", fail), func(t *testing.T) {
+			cp := filepath.Join(t.TempDir(), "state.json")
+			ws, run, err := NewJsonSerializer[MyOverallContext, gatedJC](cp)
+			require.NoError(t, err)
+			g := &gate{entered: make(chan struct{}), release: make(chan struct{})}
+			var gates atomic.Pointer[gate]
+			gates.Store(g)
+			run.UpdateJob(Job[gatedJC]{Id: "a", State: "s", C: gatedJC{gate: &gates}})
+			if fail {
+				require.NoError(t, os.Mkdir(cp, 0700)) // makes the rename fail
+			}
+
+			results := make(chan error, 2)
+			go func() { results <- ws.Close() }()
+			<-g.entered // the first Close is halfway through writing
+			go func() { results <- ws.Close() }()
+			select {
+			case <-results:
+				t.Fatal("Close returned before the run was saved")
+			case <-time.After(100 * time.Millisecond):
+			}
+			close(g.release)
+			first, second := <-results, <-results
+			require.Equal(t, first, second)
+			if fail {
+				require.Error(t, first)
+				return
+			}
+			require.NoError(t, first)
+			require.Equal(t, 1, checkpointJobs(t, cp))
+		})
+	}
+}
+
+// Without this, a busy processor could start one full write after another ahead of a waiting CheckpointSync.
+func TestJsonSerializer_WaitingCheckpointSyncGoesFirst(t *testing.T) {
+	t.Parallel()
+	ws, run, err := NewJsonSerializer[countingOC, MyJobContext](filepath.Join(t.TempDir(), "state.json"))
+	require.NoError(t, err)
+	var fullWrites atomic.Int64
+	run.Overall = countingOC{&fullWrites}
+	run.UpdateJob(walJob("a", 1))
+
+	// Between two full writes, with a CheckpointSync that is waiting but has not got the lock yet.
+	ws.ckWaiting.Add(1)
+	require.NoError(t, ws.JobUpdate(run.Jobs["a"]))
+	waitForFullWrite(ws)
+	require.Zero(t, fullWrites.Load(), "JobUpdate started a full write ahead of a waiting CheckpointSync")
+	ws.ckWaiting.Add(-1)
+
+	require.NoError(t, ws.CheckpointSync())
+	require.EqualValues(t, 1, fullWrites.Load())
+	require.Zero(t, ws.ckWaiting.Load())
+	require.NoError(t, ws.JobUpdate(run.Jobs["a"]))
+	waitForFullWrite(ws)
+	require.EqualValues(t, 2, fullWrites.Load(), "JobUpdate must start full writes again once nothing is waiting")
+	require.NoError(t, ws.Close())
+}
+
+func TestJsonSerializer_FolderNameWithPatternCharacters(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "run[1]*?")
+	require.NoError(t, os.Mkdir(dir, 0700))
+	cp := filepath.Join(dir, "state.json")
+	require.NoError(t, os.WriteFile(cp, []byte(`{"Name":"n","Jobs":{},"Overall":{}}`), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "state.incremental.sealed.000001.jsonl"),
+		[]byte(`{"v":1,"op":"job","job":{"Id":"a","State":"s","C":{"Count":1}}}`+"\n"), 0600))
+	for i := 0; i < 2; i++ {
+		ws, run, err := NewJsonSerializer[MyOverallContext, MyJobContext](cp)
+		require.NoError(t, err)
+		require.Contains(t, run.Jobs, "a", "open %d", i+1)
+		require.Empty(t, logFiles(t, dir))
+		require.NoError(t, ws.Close())
+	}
 }
 
 func requireSameFiles(t *testing.T, want, got string) {
@@ -308,11 +435,10 @@ func TestJsonSerializer_OpensLeftoverFiles(t *testing.T) {
 		{"current log", map[string]string{"state.json": state(1), cur: line(2) + line(3)}, 3, ""},
 		{"old and current log", map[string]string{"state.json": state(1), log1: line(2), cur: line(3)}, 3, ""},
 		{"several old logs from v0.0.18", map[string]string{"state.json": state(1), log1: line(2), log2: line(3), log9: line(4)}, 4, ""},
+		{"interrupted full write, no logs", map[string]string{"state.json": state(1), "state.json.tmp": strings.Repeat("x", 10_000)}, 1, ""},
 		{"interrupted full write", map[string]string{"state.json": state(1), "state.json.tmp": `{"Na`, log1: line(2)}, 2, ""},
 		{"interrupted first full write", map[string]string{"state.json.tmp": `{"Na`, log1: line(2)}, 0, ""},
 		{"logs without a state file", map[string]string{log1: line(2), cur: line(3)}, 0, ""},
-		{"previous state file only", map[string]string{"state.json.old": state(1), cur: line(2)}, 2, ""},
-		{"state file and previous one", map[string]string{"state.json": state(2), "state.json.old": state(1)}, 2, ""},
 		{"last line cut short", map[string]string{"state.json": state(1), cur: line(2) + `{"v":1,"op":"jo`}, 0, cur + ": line 2"},
 		{"bad last line", map[string]string{"state.json": state(1), cur: line(2) + "{bad\n"}, 0, cur + ": line 2"},
 		{"bad first line", map[string]string{"state.json": state(1), cur: "{bad\n" + line(2)}, 0, cur + ": line 1"},
@@ -337,16 +463,25 @@ func TestJsonSerializer_OpensLeftoverFiles(t *testing.T) {
 
 			if tc.wantCount == 0 {
 				require.Empty(t, run.Jobs)
-				require.Empty(t, dirNames(t, dir))
+				require.Empty(t, logFiles(t, dir))
 			} else {
 				require.Equal(t, tc.wantCount, run.Jobs["a"].C.Count)
-				require.Equal(t, []string{"state.json"}, dirNames(t, dir))
+				require.Empty(t, logFiles(t, dir))
 				// What the logs added must be in the state file now that they are gone.
 				_, run2, err := NewJsonSerializer[MyOverallContext, MyJobContext](filepath.Join(copyDir(t, dir), "state.json"))
 				require.NoError(t, err)
 				require.Equal(t, tc.wantCount, run2.Jobs["a"].C.Count)
 			}
+
+			// Saving must work whatever was left behind. Check after one full write, because a second would hide
+			// leftover data that the first one failed to replace.
+			run.UpdateJob(walJob("b", 1))
+			require.NoError(t, ws.CheckpointSync())
+			require.Equal(t, len(run.Jobs), checkpointJobs(t, cp))
+			require.NoError(t, ws.JobUpdate(run.Jobs["b"]))
 			require.NoError(t, ws.Close())
+			require.Equal(t, len(run.Jobs), checkpointJobs(t, cp))
+			require.NoFileExists(t, cp+".tmp")
 		})
 	}
 }
@@ -395,14 +530,20 @@ func TestProcessor_LogsUpdateBeforeNextStepStarts(t *testing.T) {
 
 type cloneInner struct{ Tags map[string]int }
 
+type cloneBase struct {
+	Shared map[string]int
+	hidden map[string]int
+}
+
 type cloneJC struct {
-	M      map[string]int
-	Nested map[string][]*cloneInner
-	Any    any
-	When   *time.Time
-	Client *cloneInner `json:"-"`
-	Self   *cloneJC    `json:",omitempty"`
-	cache  map[string]int
+	cloneBase // its exported fields are written to JSON even though its name is not exported
+	M         map[string]int
+	Nested    map[string][]*cloneInner
+	Any       any
+	When      *time.Time
+	Client    *cloneInner `json:"-"`
+	Self      *cloneJC    `json:",omitempty"`
+	cache     map[string]int
 }
 
 func TestCloneContext(t *testing.T) {
@@ -415,12 +556,19 @@ func TestCloneContext(t *testing.T) {
 		When:   &now,
 		Client: &cloneInner{},
 		cache:  map[string]int{"c": 1},
+
+		cloneBase: cloneBase{Shared: map[string]int{"s": 1}, hidden: map[string]int{"h": 1}},
 	}
 	got := cloneContext(orig)
 	require.Equal(t, orig, got)
 	require.Same(t, orig.Client, got.Client, "fields that are not persisted stay shared")
 	got.cache["c"] = 2
 	require.Equal(t, 2, orig.cache["c"], "unexported fields keep their original value")
+
+	got.Shared["s"] = 2
+	require.Equal(t, 1, orig.Shared["s"], "fields of an embedded struct must be copied")
+	got.hidden["h"] = 2
+	require.Equal(t, 2, orig.hidden["h"])
 
 	got.M["a"] = 2
 	got.Nested["x"][0].Tags["t"] = 2
@@ -444,12 +592,13 @@ func TestProcessor_ExecMayChangeMapsInPlace(t *testing.T) {
 	ws, run, err := NewJsonSerializer[MyOverallContext, cloneJC](filepath.Join(t.TempDir(), "state.json"))
 	require.NoError(t, err)
 	for i := 0; i < 200; i++ {
-		run.AddJobWithState(cloneJC{M: map[string]int{}}, "work")
+		run.AddJobWithState(cloneJC{M: map[string]int{}, cloneBase: cloneBase{Shared: map[string]int{}}}, "work")
 	}
 	states := []State[MyAppContext, MyOverallContext, cloneJC]{
 		{TriggerState: "work", Concurrency: 16, Exec: func(_ context.Context, _ MyAppContext, _ MyOverallContext, jc cloneJC) (cloneJC, string, []KickRequest[cloneJC], error) {
 			for i := 0; i < 50; i++ {
 				jc.M[fmt.Sprint(i)]++
+				jc.Shared[fmt.Sprint(i)]++
 			}
 			if jc.M["0"] == 5 {
 				return jc, "done", nil, nil

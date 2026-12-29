@@ -1380,7 +1380,7 @@ func TestProcessor_NothingWrittenBeforeFirstUpdate(t *testing.T) {
 	matches, _ := filepath.Glob(filepath.Join(dir, "state.incremental.sealed.*.jsonl"))
 	require.Empty(t, matches, "the old log should be removed after Close")
 
-	// Active incremental file may exist but should be empty (re-created by checkpoint)
+	// The current log may exist, but it must be empty
 	incrementalPath := filepath.Join(dir, "state.incremental.jsonl")
 	info, err := os.Stat(incrementalPath)
 	if err == nil {

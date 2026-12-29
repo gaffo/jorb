@@ -111,6 +111,8 @@ This is passed into each state exec function invocation
 This is the overall state for your job, store state (generally immutable) here for values that all of your jobs in a Run will need. 
 I'll store things like a database name, or file name or work directory that is specific to that run.
 
+Don't change it while the run is executing. It is shared by every exec and saved in the background, so changing a map in it can crash the program.
+
 This is passed into each state exec function invocation
 
 ## JC: Job Context
@@ -120,6 +122,8 @@ will need.
 This is passed into each state exec function invocation. You mutate it locally and return the updated JC.
 
 *NOTE*: These fields need to be JSON serialzable.
+
+A JC is plain data. Each exec gets its own copy of it, including its maps, slices and whatever its pointers point to, so you can change them in place. Things your jobs share, like a client, a lock or a counter, go in the AC, or in a field tagged `json:"-"`. Anywhere else, each exec would get its own copy of them.
 
 ## Job
 A job has a State (string) and a JC which contains your workflow specific state for each job. Jobs also track their state transitions, parent jobs, and errors per state.
@@ -182,8 +186,6 @@ What you can lose:
 * **Power loss or OS crash:** possibly the updates since the last rewrite of the run file, because the log is not synced to the drive.
 
 If a crash cuts the last line of a log short, `NewJsonSerializer` returns an error with the file and line number and changes nothing. That update was never saved, so delete the line and start again.
-
-Each exec gets its own copy of the maps, slices and pointers in your JC, so you can change them in place. Fields tagged `json:"-"`, unexported fields and types with their own `MarshalJSON` are not copied.
 
 If you do not need disk persistence, use `NilSerializer` as the persistence argument (no-op append/checkpoint).
 

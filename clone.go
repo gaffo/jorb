@@ -7,6 +7,9 @@ import (
 
 // cloneContext copies a job context so a full write can save the job while Exec is changing it.
 // Anything that isn't written to JSON is not copied, nor are types with their own MarshalJSON.
+//
+// A job context is plain data. Things that jobs share, such as a client or a lock, belong in the app context,
+// or in a field tagged json:"-". Anywhere else, each Exec would get its own copy of them.
 func cloneContext[JC any](c JC) JC {
 	v := reflect.ValueOf(&c).Elem()
 	v.Set(cloneValue(v, map[cloneKey]reflect.Value{}))
@@ -76,15 +79,26 @@ func cloneValue(v reflect.Value, seen map[cloneKey]reflect.Value) reflect.Value 
 		}
 		out := reflect.New(v.Type()).Elem()
 		out.Set(v)
-		for i := 0; i < v.NumField(); i++ {
-			f := v.Type().Field(i)
-			if f.IsExported() && f.Tag.Get("json") != "-" {
-				out.Field(i).Set(cloneValue(out.Field(i), seen))
-			}
-		}
+		cloneFields(out, seen)
 		return out
 	}
 	return v
+}
+
+// cloneFields replaces the fields of the struct v that are written to JSON with copies.
+func cloneFields(v reflect.Value, seen map[cloneKey]reflect.Value) {
+	for i := 0; i < v.NumField(); i++ {
+		f := v.Type().Field(i)
+		switch {
+		case f.Tag.Get("json") == "-":
+		case f.IsExported():
+			v.Field(i).Set(cloneValue(v.Field(i), seen))
+		case f.Anonymous && f.Type.Kind() == reflect.Struct:
+			// JSON writes the exported fields of an embedded struct even if its type name is not exported.
+			// Go doesn't allow setting the struct as a whole, only the fields inside it.
+			cloneFields(v.Field(i), seen)
+		}
+	}
 }
 
 func cloneElems(v reflect.Value, seen map[cloneKey]reflect.Value) {

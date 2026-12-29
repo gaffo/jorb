@@ -15,7 +15,7 @@ import (
 type Run[OC any, JC any] struct {
 	Name    string             // Name of the run
 	Jobs    map[string]Job[JC] // Map of jobs, where keys are job ids and values are Job states
-	Overall OC                 // Overall overall state that is usful to all jobs, basically context for the overall batch
+	Overall OC                 // Overall overall state that is usful to all jobs, basically context for the overall batch. Don't change it while the run is executing
 	m       sync.Mutex         // Mutex used for indexing operations
 }
 
