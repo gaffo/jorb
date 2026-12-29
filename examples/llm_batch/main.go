@@ -9,8 +9,8 @@
 // Some prompts fail with an error the program doesn't know. Those jobs end in
 // the state run-prompt-unknown-error. To run them again, change their state back
 // to "new" in llm_batch.state.json with a text editor, sed or an AI, and start
-// the program again. If the program crashed or was killed, run this first, so
-// that the file has everything that was saved:
+// the program again. If the program crashed, was killed, or was stopped with a
+// second Ctrl-C, run this first, so that the file has everything that was saved:
 //
 //	go run ./examples/llm_batch --recover
 //
@@ -77,13 +77,14 @@ type Job struct {
 }
 
 func main() {
-	recoverOnly := flag.Bool("recover", false, "bring the state file up to date after a crash, then exit")
+	recoverOnly := flag.Bool("recover", false, "bring the state file up to date after a crash or a kill, then exit")
 	flag.Parse()
 
 	// jorb logs several lines per job at Info level. Only show warnings and errors.
 	slog.SetLogLoggerLevel(slog.LevelWarn)
 
-	// The first Ctrl-C cancels ctx, which makes Exec return. A second one ends the program at once.
+	// The first Ctrl-C cancels ctx, which makes Exec return. A second one ends the program at once,
+	// without closing the serializer.
 	ctx, stop := jorb.ContextWithSignals(context.Background())
 	defer stop()
 

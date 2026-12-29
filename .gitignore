@@ -2,3 +2,7 @@
 .idea
 *.iml
 *.pprof
+
+# Files the examples write
+llm_batch.*
+aimd.state.*

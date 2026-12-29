@@ -1,8 +1,10 @@
 // Command aimd shows adaptive rate limiting on its own: 100 jobs call an API
 // that turns away 1 call in 10, and the limiter slows down and recovers.
 //
-// If it crashed or was killed, run it with --recover before you edit
-// aimd.state.json. To start over, run: rm -rf aimd.state.*
+// If it crashed, was killed, or was stopped with a second Ctrl-C, run it with
+// --recover before you edit aimd.state.json. To start over, run:
+//
+//	rm -rf aimd.state.*
 package main
 
 import (
@@ -31,13 +33,14 @@ type JobContext struct {
 }
 
 func main() {
-	recoverOnly := flag.Bool("recover", false, "bring the state file up to date after a crash, then exit")
+	recoverOnly := flag.Bool("recover", false, "bring the state file up to date after a crash or a kill, then exit")
 	flag.Parse()
 
 	// jorb logs several lines per job at Info level. Only show warnings and errors.
 	slog.SetLogLoggerLevel(slog.LevelWarn)
 
-	// The first Ctrl-C cancels ctx, which makes Exec return. A second one ends the program at once.
+	// The first Ctrl-C cancels ctx, which makes Exec return. A second one ends the program at once,
+	// without closing the serializer.
 	ctx, stop := jorb.ContextWithSignals(context.Background())
 	defer stop()
 
