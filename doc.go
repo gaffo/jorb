@@ -163,9 +163,13 @@
 //
 // # States
 //
-// Start jobs with [Run.AddJob], which puts them in [TRIGGER_STATE_NEW]. Declare
-// the other state names as constants: a job sent to a name that isn't in the list
-// of states crashes the program.
+// Always make [TRIGGER_STATE_NEW] the first state, and add jobs with [Run.AddJob],
+// which starts them there. [Run.AddJobWithState] puts a job straight into a later
+// state. That is mostly useful in tests, to try one step without running the ones
+// before it.
+//
+// Declare the other state names as constants: a job sent to a name that isn't in
+// the list of states crashes the program.
 //
 // Keep each state to one small step. A code change could have separate states for
 // editing files, git add, git commit and git push. When a step fails, the job's

@@ -201,7 +201,7 @@ Jorb includes built-in adaptive rate limiting using AIMD (Additive Increase, Mul
 ```go
 states := []jorb.State[AC, OC, JC]{
     {
-        TriggerState: "api-call",
+        TriggerState: jorb.TRIGGER_STATE_NEW,
         Exec:         makeAPICall,
         Concurrency:  10,
         RateLimit:    jorb.NewAIMDRateLimiter(100, 10, 200), // start, min, max req/s
@@ -215,7 +215,7 @@ Return `&jorb.RateLimitError{Err: err}` from your exec function when rate limits
 func makeAPICall(ctx context.Context, ac AC, oc OC, jc JC) (JC, string, []jorb.KickRequest[JC], error) {
     _, err := api.Call()
     if isRateLimited(err) {
-        return jc, "api-call", nil, &jorb.RateLimitError{Err: err}
+        return jc, jorb.TRIGGER_STATE_NEW, nil, &jorb.RateLimitError{Err: err}
     }
     return jc, "done", nil, nil
 }
@@ -237,7 +237,7 @@ Set `State.Timeout` to bound how long a single `Exec` invocation may run. When t
 ```go
 states := []jorb.State[AC, OC, JC]{
     {
-        TriggerState: "fetch",
+        TriggerState: jorb.TRIGGER_STATE_NEW,
         Exec:         fetch,
         Concurrency:  10,
         Timeout: &jorb.Timeout{
@@ -333,7 +333,8 @@ it's fine if you take the job that kicked everythign else and send it to a terma
 * **JC:** one job's input, progress and results, as plain JSON data in exported fields. Change your copy and return it.
 
 ## Name your states, and keep them small
-* Add jobs with `run.AddJob`, which starts them in `jorb.TRIGGER_STATE_NEW` (`"new"`).
+* Always make `jorb.TRIGGER_STATE_NEW` (`"new"`) your first state, and add jobs with `run.AddJob`, which starts them there.
+* Prefer `AddJob` over `AddJobWithState`, which puts a job straight into a later state. That is mostly useful in tests, to try one step without running the ones before it.
 * Make the other state names constants. A job sent to a state that doesn't exist crashes the program.
 * Do one small step per state, like the git steps [above](#states). The state then tells you exactly where a job failed, and you can run that step again without repeating the ones before it.
 

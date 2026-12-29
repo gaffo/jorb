@@ -23,7 +23,7 @@ func main() {
 
 	states := []jorb.State[ac, oc, jc]{
 		{
-			TriggerState: "A",
+			TriggerState: jorb.TRIGGER_STATE_NEW,
 			Exec: func(ctx context.Context, ac ac, oc oc, jc jc) (jc, string, []jorb.KickRequest[jc], error) {
 				time.Sleep(time.Duration(rand.Intn(1000)) * time.Millisecond)
 				return jc, "B", nil, nil
@@ -73,7 +73,7 @@ func main() {
 
 	if len(run.Jobs) == 0 {
 		for i := 0; i < 100; i++ {
-			run.AddJobWithState(jc{}, "A")
+			run.AddJob(jc{})
 		}
 	}
 
