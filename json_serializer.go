@@ -103,15 +103,15 @@ type JsonSerializer[OC, JC any] struct {
 	// logMu guards the fields below. If it were held while run.json is written, every job would have to wait for that,
 	// so a full write only holds it while it starts.
 	logMu      sync.Mutex
-	currentLog io.WriteCloser // the open current log, nil until the first JobUpdate
+	currentLog io.WriteCloser // the open current log, nil until something is saved
 	stopErr    error          // once set, nothing more is written and every write returns this error
 }
 
 // NewJsonSerializer opens the run saved in the file at checkpointPath, and returns it with the serializer that keeps
 // saving it. If there is no such file, the run is empty and the caller should add its jobs.
 //
-// If the program was killed before it called Close, the run has every change that was saved before that. If any of
-// its files can't be read, NewJsonSerializer returns an error and leaves them all as they are.
+// If the program was killed before it called Close, the run has every change that was saved before that. If run.json is
+// there but it or a log can't be read, NewJsonSerializer returns an error and leaves them all as they are.
 func NewJsonSerializer[OC, JC any](checkpointPath string) (*JsonSerializer[OC, JC], *Run[OC, JC], error) {
 	if err := os.MkdirAll(filepath.Dir(checkpointPath), 0700); err != nil {
 		return nil, nil, err
@@ -126,7 +126,10 @@ func NewJsonSerializer[OC, JC any](checkpointPath string) (*JsonSerializer[OC, J
 // newSerializerFor only works out the names of the files. The logs are next to run.json and named after it:
 // run.incremental.jsonl and run.incremental.sealed.000001.jsonl.
 func newSerializerFor[OC, JC any](stateFilePath string) *JsonSerializer[OC, JC] {
-	withoutExt := strings.TrimSuffix(stateFilePath, filepath.Ext(stateFilePath))
+	// In a path like link/../run.json, where link is a symlink, Clean can give another folder. leftoverLogs looks for logs
+	// in the clean path, so they must be written there too, or their changes would be lost. run.json itself stays at the
+	// path as given, because that is where v0.0.18 saved it.
+	withoutExt := strings.TrimSuffix(filepath.Clean(stateFilePath), filepath.Ext(stateFilePath))
 	return &JsonSerializer[OC, JC]{
 		stateFilePath:  stateFilePath,
 		currentLogPath: withoutExt + ".incremental.jsonl",
@@ -168,11 +171,12 @@ func (w *JsonSerializer[OC, JC]) openRun() error {
 //  2. Rename run.json.tmp to run.json.
 //  3. Delete the logs, oldest first. Every job in them must be in snap as well.
 //
-// The program can be killed between any of these, or during one. The next start still gets the same run:
+// The program can be killed between any of these, or during one. The next start still gets every job as it was last saved:
 //
 //   - Killed before 2: run.json and the logs are as they were, and run.json.tmp is never read.
-//   - Killed after 2: run.json has everything, but the logs are still there and are applied again. That changes
-//     nothing, because a log line holds a whole job, and the last line for a job is the same as in run.json.
+//   - Killed after 2: the logs are still there and are applied again. Each line holds a whole job, so every job ends up
+//     as it was last logged. Only a change the program made without JobUpdate can be undone by this, and Close had not
+//     returned yet, so it was not saved.
 //   - Killed during 3: the old log is deleted first. If only the current log were gone, applying the old log would
 //     put jobs back to how they were earlier.
 func (w *JsonSerializer[OC, JC]) saveRun(snap *savedRun[OC], logs ...string) error {
@@ -238,7 +242,6 @@ func (w *JsonSerializer[OC, JC]) readRun(logs []string) (run *Run[OC, JC], found
 	if err := json.Unmarshal(data, run); err != nil {
 		return nil, false, fmt.Errorf("read %s: %w", w.stateFilePath, err)
 	}
-	run.Init()
 
 	maxLineBytes := w.cfg.MaxReplayLineBytes
 	if maxLineBytes == 0 {
@@ -249,6 +252,7 @@ func (w *JsonSerializer[OC, JC]) readRun(logs []string) (run *Run[OC, JC], found
 			return nil, false, fmt.Errorf("replay %s: %w", path, err)
 		}
 	}
+	run.Init() // after the logs, because v0.0.18 logged kicked jobs without a LastUpdate
 	return run, true, nil
 }
 

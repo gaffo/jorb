@@ -1,11 +1,14 @@
 package jorb
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -26,8 +29,12 @@ type (
 	counts map[string]int    // the Count of each job, by ID
 )
 
-// job is the JSON of a job. Its LastUpdate also depends on count, to notice if that changes.
+// job is the JSON of a job. Its LastUpdate also depends on count, to notice if that changes. A job with count 0 has no
+// LastUpdate, like the kicked jobs that v0.0.18 logged.
 func job(id string, count int) string {
+	if count == 0 {
+		return fmt.Sprintf(`{"Id":%q,"C":{"Count":0},"State":"s","StateErrors":{},"LastUpdate":null}`, id)
+	}
 	return fmt.Sprintf(`{"Id":%q,"C":{"Count":%d},"State":"s","StateErrors":{},"LastUpdate":"2024-01-01T00:00:%02dZ"}`, id, count, count)
 }
 
@@ -104,6 +111,7 @@ func TestNewJsonSerializer_StartsFromLeftoverFiles(t *testing.T) {
 		{"several old logs", files{stateFile: state(9), oldLog: lines(a8), oldLog2: lines(a7), oldLog10: lines(a6)}, counts{"a": 6, "idle": 1}, only, ""},
 		{"several old logs and a current log", files{stateFile: state(9), oldLog2: lines(a8), oldLog10: lines(a7), currentLog: lines(a6)}, counts{"a": 6, "idle": 1}, only, ""},
 		{"several old logs, killed after deleting one", files{stateFile: state(6), oldLog10: lines(a7), currentLog: lines(a6)}, counts{"a": 6, "idle": 1}, only, ""},
+		{"kick without a time", files{stateFile: state(9), currentLog: lines(job("a->0", 0), a8)}, counts{"a": 8, "a->0": 0, "idle": 1}, only, ""},
 
 		// Files that can't be read. Nothing may change, so that someone can repair them.
 		{"cut-off last line in the current log", files{stateFile: state(9), currentLog: lines(a8) + `{"v":1,"op":"jo`}, nil, []string{currentLog, stateFile}, currentLog + ": line 2"},
@@ -116,11 +124,13 @@ func TestNewJsonSerializer_StartsFromLeftoverFiles(t *testing.T) {
 		{"unknown op", files{stateFile: state(9), currentLog: `{"v":1,"op":"delete","job":` + a8 + `}`}, nil, []string{currentLog, stateFile}, currentLog + `: line 1: unknown op "delete"`},
 		{"empty state.json", files{stateFile: "", currentLog: lines(a8)}, nil, []string{currentLog, stateFile}, stateFile},
 		{"cut-off state.json", files{stateFile: state(9)[:100], currentLog: lines(a8)}, nil, []string{currentLog, stateFile}, stateFile},
+		{"folder in place of state.json", files{stateFile: folder, oldLog: lines(a8), currentLog: lines(a7)}, nil, []string{currentLog, oldLog, stateFile}, stateFile},
+		{"folder in place of the current log", files{stateFile: state(9), oldLog: lines(a8), currentLog: folder}, nil, []string{currentLog, oldLog, stateFile}, currentLog + ": read"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			putFiles(t, dir, tc.before)
-			run, err := openRun(dir)
+			run, err := openDir(dir)
 			require.Equal(t, tc.after, dirNames(t, dir))
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
@@ -130,9 +140,14 @@ func TestNewJsonSerializer_StartsFromLeftoverFiles(t *testing.T) {
 			require.NoError(t, err)
 			requireJobs(t, tc.jobs, run)
 
-			again, err := openRun(dir)
+			again, err := openDir(dir)
 			require.NoError(t, err)
-			require.Equal(t, run.Jobs, again.Jobs)
+			// As JSON, because the same time can differ in memory after it was read from a file.
+			want, err := json.Marshal(run.Jobs)
+			require.NoError(t, err)
+			got, err := json.Marshal(again.Jobs)
+			require.NoError(t, err)
+			require.Equal(t, string(want), string(got))
 			require.Equal(t, tc.after, dirNames(t, dir))
 		})
 	}
@@ -190,7 +205,7 @@ func TestNewJsonSerializer_SameRunIfStartsAreKilled(t *testing.T) {
 	putFiles(t, stopped, before)
 	putFiles(t, real, before)
 	start(stopped, len(stopAfter)-1)
-	_, err := openRun(real)
+	_, err := openDir(real)
 	require.NoError(t, err)
 	requireSameFiles(t, real, stopped)
 
@@ -205,7 +220,7 @@ func TestNewJsonSerializer_SameRunIfStartsAreKilled(t *testing.T) {
 			require.Contains(t, string(data), want.saved, "after %s", want.change)
 
 			start(dir, second)
-			run, err := openRun(dir)
+			run, err := openDir(dir)
 			require.NoError(t, err)
 			requireJobs(t, counts{"a": 7, "idle": 1}, run)
 			require.Equal(t, []string{stateFile}, dirNames(t, dir))
@@ -243,7 +258,7 @@ func TestNewJsonSerializer_FailsThenStartsOnceFixed(t *testing.T) {
 				require.NoError(t, os.Chmod(dir, 0500))
 				t.Cleanup(func() { _ = os.Chmod(dir, 0700) }) // so that it can be deleted
 			}
-			_, err := openRun(dir)
+			_, err := openDir(dir)
 			require.ErrorContains(t, err, tc.failsOn)
 			require.Len(t, dirNames(t, dir), len(tc.before))
 			delete(tc.before, tmpFile)
@@ -251,12 +266,60 @@ func TestNewJsonSerializer_FailsThenStartsOnceFixed(t *testing.T) {
 
 			require.NoError(t, os.Chmod(dir, 0700))
 			require.NoError(t, os.RemoveAll(filepath.Join(dir, tmpFile)))
-			run, err := openRun(dir)
+			run, err := openDir(dir)
 			require.NoError(t, err)
 			requireJobs(t, tc.jobs, run)
 			require.Empty(t, logFiles(t, dir))
 		})
 	}
+}
+
+type brokenOC struct{}
+
+func (brokenOC) MarshalJSON() ([]byte, error) { return nil, errors.New("no JSON for this") }
+
+// If Overall can't be turned into JSON, the new state.json would be incomplete. It must not replace the one that is there.
+func TestNewJsonSerializer_FailsWhenOverallCannotBeEncoded(t *testing.T) {
+	t.Parallel()
+	before := files{stateFile: state(9), oldLog: lines(job("a", 8)), currentLog: lines(job("a", 7))}
+	dir := t.TempDir()
+	putFiles(t, dir, before)
+	_, _, err := NewJsonSerializer[brokenOC, MyJobContext](filepath.Join(dir, stateFile))
+	require.ErrorContains(t, err, "no JSON for this")
+	requireUnchanged(t, dir, before)
+	require.Equal(t, []string{currentLog, oldLog, stateFile}, dirNames(t, dir))
+}
+
+// If link is a symlink, link/../state.json is next to the folder that link points to, and not next to link. v0.0.18 saved
+// state.json there, but wrote the logs next to link. If one of them were looked for in the other folder, changes would be
+// lost.
+func TestNewJsonSerializer_FindsFilesWhenPathGoesThroughSymlink(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	besideLink, besideTarget := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+	require.NoError(t, os.MkdirAll(filepath.Join(besideTarget, "target"), 0700))
+	require.NoError(t, os.Mkdir(besideLink, 0700))
+	require.NoError(t, os.Symlink(filepath.Join(besideTarget, "target"), filepath.Join(besideLink, "link")))
+	path := besideLink + "/link/../" + stateFile
+	putFiles(t, besideTarget, files{stateFile: state(9)})
+	putFiles(t, besideLink, files{oldLog: lines(job("a", 8)), currentLog: lines(job("a", 7))})
+
+	ws, run, err := NewJsonSerializer[MyOverallContext, MyJobContext](path)
+	require.NoError(t, err)
+	requireJobs(t, counts{"a": 7, "idle": 1}, run)
+	require.Empty(t, logFiles(t, besideLink))
+
+	// Leave a change in the old log only, as if the program were killed in a full write.
+	ws.fullWriteMu.Lock()
+	run.UpdateJob(walJob("a", 6))
+	require.NoError(t, ws.JobUpdate(run.Jobs["a"]))
+	ws.logMu.Lock()
+	_, err = ws.startFullWrite()
+	ws.logMu.Unlock()
+	require.NoError(t, err)
+	_, run, err = NewJsonSerializer[MyOverallContext, MyJobContext](path)
+	require.NoError(t, err)
+	require.Equal(t, 6, run.Jobs["a"].C.Count)
 }
 
 func putFiles(t *testing.T, dir string, fs files) {
@@ -271,7 +334,7 @@ func putFiles(t *testing.T, dir string, fs files) {
 	}
 }
 
-func openRun(dir string) (*Run[MyOverallContext, MyJobContext], error) {
+func openDir(dir string) (*Run[MyOverallContext, MyJobContext], error) {
 	_, run, err := NewJsonSerializer[MyOverallContext, MyJobContext](filepath.Join(dir, stateFile))
 	return run, err
 }
@@ -279,19 +342,28 @@ func openRun(dir string) (*Run[MyOverallContext, MyJobContext], error) {
 func requireUnchanged(t *testing.T, dir string, want files) {
 	t.Helper()
 	for name, content := range want {
+		if content == folder {
+			require.DirExists(t, filepath.Join(dir, name, "something"))
+			continue
+		}
 		data, err := os.ReadFile(filepath.Join(dir, name))
 		require.NoError(t, err)
 		require.Equal(t, content, string(data), name)
 	}
 }
 
-// requireJobs checks that the run has exactly these jobs, and that each LastUpdate is still the one from the file.
+// requireJobs checks that the run has exactly these jobs, and that each LastUpdate is still the one from the file, or the
+// current time if it had none there.
 func requireJobs(t *testing.T, want counts, run *Run[MyOverallContext, MyJobContext]) {
 	t.Helper()
 	got := counts{}
 	for id, j := range run.Jobs {
 		got[id] = j.C.Count
 		require.NotNil(t, j.LastUpdate, id)
+		if j.C.Count == 0 {
+			require.WithinDuration(t, time.Now(), *j.LastUpdate, time.Minute, id)
+			continue
+		}
 		require.Equal(t, j.C.Count, j.LastUpdate.Second(), "LastUpdate of %s", id)
 	}
 	require.Equal(t, want, got)

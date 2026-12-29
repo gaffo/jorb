@@ -88,14 +88,14 @@ func generateJobID() string {
 	return fmt.Sprintf("%08x", uint32(b[0])<<24|uint32(b[1])<<16|uint32(b[2])<<8|uint32(b[3]))
 }
 
+// Init sets LastUpdate to now on every job that has none. It is called when a run is created or loaded.
 func (r *Run[OC, JC]) Init() {
 	r.m.Lock()
 	defer r.m.Unlock()
 
-	for _, j := range r.Jobs {
-		// if it doesn't have a last event, give it one
+	for id, j := range r.Jobs {
 		if j.LastUpdate == nil {
-			j.UpdateLastEvent()
+			r.Jobs[id] = j.UpdateLastEvent()
 		}
 	}
 }
