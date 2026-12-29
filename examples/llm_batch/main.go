@@ -9,7 +9,10 @@
 //
 //	go run ./examples/llm_batch            # first run: 1000 prompts
 //	go run ./examples/llm_batch            # rerun: resumes, finishes the rest
-//	rm -r llm_batch.state.json* answers.jsonl   # start over
+//
+// To start over, delete the saved run and the answers:
+//
+//	find . -maxdepth 1 \( -name 'llm_batch.state.*' -o -name answers.jsonl \) -delete
 package main
 
 import (
@@ -22,6 +25,7 @@ import (
 	"log/slog"
 	"math/rand"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/gaffo/jorb"
@@ -58,7 +62,10 @@ type Job struct {
 }
 
 func main() {
-	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil))) // jorb logs every job at Info
+	// jorb logs every job at Info. slog.SetDefault also redirects the log
+	// package, so point that back at stderr to keep log.Fatal visible.
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	log.SetOutput(os.Stderr)
 
 	out, err := os.OpenFile("answers.jsonl", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -70,9 +77,10 @@ func main() {
 		{
 			TriggerState: "complete",
 			Exec:         complete,
-			Concurrency:  32, // in-flight requests
-			// Start at 20 req/s, never below 1, never above 200. Halves on
-			// each RateLimitError, then climbs by 1 req/s each second.
+			Concurrency:  32,
+			// Start at 20 req/s, never below 1, never above 200. A
+			// RateLimitError halves the rate, at most once per 500ms; successes
+			// raise it by at most 1 req/s each second.
 			RateLimit: jorb.NewAIMDRateLimiter(20, 1, 200),
 			Timeout:   &jorb.Timeout{Duration: 60 * time.Second, FailState: "timed-out"},
 		},
@@ -83,8 +91,6 @@ func main() {
 		},
 		{TriggerState: "written", Terminal: true},
 		{TriggerState: "failed", Terminal: true},
-		// To retry timeouts, rerun with this state non-terminal, or edit
-		// "timed-out" to "complete" in the checkpoint file.
 		{TriggerState: "timed-out", Terminal: true},
 	}
 
@@ -125,7 +131,7 @@ func complete(ctx context.Context, app App, oc Overall, jc Job) (Job, string, []
 		jc.LastErr = err.Error()
 		return jc, "failed", nil, err
 	case err != nil:
-		return jc, "complete", nil, err // retry
+		return jc, "complete", nil, err
 	}
 	jc.Answer = answer
 	return jc, "write", nil, nil
@@ -141,7 +147,6 @@ func write(ctx context.Context, app App, _ Overall, jc Job) (Job, string, []jorb
 	return jc, "written", nil, nil
 }
 
-// progress prints one line per status update.
 type progress struct{}
 
 func (progress) StatusUpdate(counts []jorb.StatusCount) {
@@ -171,5 +176,6 @@ func (m fakeModel) Complete(ctx context.Context, prompt string) (string, error) 
 	if rand.Float64() < 0.01 {
 		return "", errors.New("503 upstream error")
 	}
-	return "answer to: " + prompt[len(prompt)-20:], nil
+	question := prompt[strings.LastIndex(prompt, "\n")+1:]
+	return "answer to: " + question, nil
 }

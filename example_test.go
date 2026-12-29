@@ -75,7 +75,8 @@ func ExampleProcessor() {
 }
 
 // Fan-out: a job returns KickRequests to spawn child jobs, here one per page
-// of a listing. Children get IDs of the form "<parent id>-><n>".
+// of a listing. Children get IDs of the form "<parent id>-><n>", with n counted
+// from 0 on every return, so a job should return kicks from only one step.
 func ExampleKickRequest() {
 	defer quietLogs()()
 
@@ -132,7 +133,7 @@ func ExampleKickRequest() {
 
 // Adaptive rate limiting for a flaky API: return a RateLimitError when the
 // service answers 429 and send the job back to the same state to retry. The
-// AIMD limiter halves its rate on each backoff and climbs back while calls succeed.
+// AIMD limiter lowers its rate on backoff and climbs back while calls succeed.
 func ExampleAIMDRateLimiter() {
 	defer quietLogs()()
 

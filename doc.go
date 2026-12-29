@@ -16,15 +16,21 @@
 // updated JC, the next state (the same state means retry), optional
 // [KickRequest] values that spawn child jobs, and an error that is recorded on
 // the job. Terminal states never run; [Processor.Exec] returns once every job
-// is in a terminal state. The application context (AC) carries clients and
-// other things that are not persisted.
+// is in a terminal state, or with the context's error if it is canceled. The
+// application context (AC) carries clients and other things that are not
+// persisted.
+//
+// Child IDs are "<parent id>-><n>", with n counted from 0 each time Exec
+// returns. A job that returns kicks more than once overwrites its earlier
+// children, so return kicks from only one step of a job, and not on a retry.
 //
 // # Rate limiting
 //
 // Set State.RateLimit to a *rate.Limiter for a fixed rate, or to an
 // [AIMDRateLimiter] to adapt: return a [RateLimitError] from Exec when the
-// downstream service pushes back and the limiter halves its rate, then climbs
-// back by one request per second per second while calls succeed.
+// downstream service pushes back. By default the limiter halves its rate at most
+// once per 500ms, and climbs by at most one request per second each second while
+// calls succeed.
 //
 // # Persistence
 //

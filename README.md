@@ -17,42 +17,57 @@ go get github.com/gaffo/jorb
 ## Example: rate-limited batch with retries
 
 ```go
+const maxAttempts = 5
+
 states := []jorb.State[App, Overall, Job]{
     {
         TriggerState: "complete",
-        Exec:         complete,                              // your function
-        Concurrency:  32,                                    // in-flight calls
-        RateLimit:    jorb.NewAIMDRateLimiter(20, 1, 200),   // start, min, max req/s
-        Timeout:      &jorb.Timeout{Duration: time.Minute, FailState: "timed-out"},
+        Exec:         complete,
+        Concurrency:  32,
+        RateLimit:    jorb.NewAIMDRateLimiter(20, 1, 200), // start, min, max req/s
+        Timeout:      &jorb.Timeout{Duration: time.Minute, FailState: "failed"},
     },
     {TriggerState: "done", Terminal: true},
-    {TriggerState: "timed-out", Terminal: true},
+    {TriggerState: "failed", Terminal: true},
 }
 
 func complete(ctx context.Context, app App, oc Overall, jc Job) (Job, string, []jorb.KickRequest[Job], error) {
     answer, err := app.Model.Complete(ctx, jc.Prompt)
     if isRateLimited(err) {
-        return jc, "complete", nil, &jorb.RateLimitError{Err: err} // halve the rate, retry
+        return jc, "complete", nil, &jorb.RateLimitError{Err: err} // lower the rate and retry
     }
     if err != nil {
-        return jc, "complete", nil, err // record the error, retry
+        jc.Attempts++
+        if jc.Attempts >= maxAttempts {
+            return jc, "failed", nil, err
+        }
+        return jc, "complete", nil, err // same state: retry
     }
     jc.Answer = answer
     return jc, "done", nil, nil
 }
 
-store, run, _ := jorb.NewJsonSerializer[Overall, Job]("batch.state.json") // restores the last run, if any
+store, run, err := jorb.NewJsonSerializer[Overall, Job]("batch.state.json") // restores the last run, if any
+if err != nil {
+    log.Fatal(err)
+}
 defer store.Close()
 if len(run.Jobs) == 0 { // nothing to resume: start a new batch
     for _, prompt := range prompts {
         run.AddJobWithState(Job{Prompt: prompt}, "complete")
     }
 }
-p, _ := jorb.NewProcessor(App{Model: client}, states, store, &jorb.NilStatusListener{})
-p.Exec(ctx, run) // returns when every job is in a terminal state
+p, err := jorb.NewProcessor(App{Model: client}, states, store, &jorb.NilStatusListener{})
+if err != nil {
+    log.Fatal(err)
+}
+// Exec returns when every job is in a terminal state, or with ctx's error if ctx is canceled.
+if err := p.Exec(ctx, run); err != nil {
+    log.Print(err)
+}
 ```
 
-The complete, runnable version (offline, with a fake model that enforces a real capacity limit) is [`examples/llm_batch/main.go`](examples/llm_batch/main.go): `go run ./examples/llm_batch`, Ctrl-C it, run it again. Smaller runnable examples are on [pkg.go.dev](https://pkg.go.dev/github.com/gaffo/jorb#pkg-examples).
+For a runnable version with a fake model, clone the repo and run `go run ./examples/llm_batch`. Ctrl-C it and run it again to see it resume.
 
 ## When to use jorb, and when not
 
@@ -60,11 +75,11 @@ The complete, runnable version (offline, with a fake model that enforces a real 
 |---|---|
 | A big batch on one box, per-step rate limits and concurrency, resume after a crash | **jorb** |
 | A bounded group of goroutines with no persistence or rate limiting | `errgroup` or `sourcegraph/conc` |
-| Background jobs enqueued by a web app, run by workers on several machines | A durable queue: River (Postgres), Asynq (Redis) |
+| Background jobs enqueued by a web app, run by workers on several machines | A durable queue: River (Postgres or SQLite), Asynq (Redis) |
 | Long-lived workflows that must survive the host dying, with history and signals | Temporal |
 | A one-off script that calls one API a few hundred times | A loop and a `rate.Limiter` |
 
-jorb runs in one process and keeps the whole run in memory, checkpointed to a JSON file. It is not a distributed system, and it does not try to be: if the machine or its disk is lost, so is the run, and every job's state must fit in memory and serialize to JSON.
+Every job's state must fit in memory and serialize to JSON. If the disk is lost, so is the run.
 
 ## Why "concentrated" computing
 
