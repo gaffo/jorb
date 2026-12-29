@@ -31,6 +31,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"os"
@@ -102,15 +103,8 @@ type JsonSerializer[OC, JC any] struct {
 	// logMu guards the fields below. It is never held while the state file is being written, so a full write
 	// does not hold up job updates.
 	logMu      sync.Mutex
-	currentLog *os.File // the open current log, nil until the first job update
-	stopErr    error    // once set, nothing more is written and every write returns this error
-}
-
-// logPaths returns where the logs of a state file go: next to it and named after it. For .../run.json they are
-// .../run.incremental.jsonl and .../run.incremental.sealed.000001.jsonl.
-func logPaths(stateFilePath string) (currentLog, oldLog string) {
-	withoutExt := strings.TrimSuffix(stateFilePath, filepath.Ext(stateFilePath))
-	return withoutExt + ".incremental.jsonl", withoutExt + ".incremental.sealed.000001.jsonl"
+	currentLog io.WriteCloser // the open current log, nil until the first job update
+	stopErr    error          // once set, nothing more is written and every write returns this error
 }
 
 // NewJsonSerializer opens the run saved in the state file at checkpointPath, and returns it with the serializer
@@ -122,56 +116,91 @@ func NewJsonSerializer[OC, JC any](checkpointPath string) (*JsonSerializer[OC, J
 	if err := os.MkdirAll(filepath.Dir(checkpointPath), 0700); err != nil {
 		return nil, nil, err
 	}
-	w := &JsonSerializer[OC, JC]{stateFilePath: checkpointPath}
-	w.currentLogPath, w.oldLogPath = logPaths(checkpointPath)
-	if err := w.recoverRun(); err != nil {
+	w := newSerializerFor[OC, JC](checkpointPath)
+	steps, err := w.loadRun()
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := runSteps(steps); err != nil {
 		return nil, nil, err
 	}
 	return w, w.run, nil
 }
 
-// recoverRun loads the run at startup and leaves only the state file on disk, with everything in it. It works
-// like a full write:
-//
-//  1. Read the state file, then apply the old log and the current log to the run in memory.
-//  2. Write that run to the .tmp file.
-//  3. Rename the .tmp file over the state file.
-//  4. Delete the old log.
-//  5. Delete the current log.
-//
-// It may be killed at any point, any number of times. The next start always gets the same run:
-//
-//   - Before step 3, the state file and the logs are as they were, and a .tmp file is never read.
-//   - After step 3, the state file has every update, and both logs are still there. Applying them again changes
-//     nothing: each line holds a whole job, and the last line for a job is what the state file already has.
-//   - After step 4, the same goes for the current log. The old log must go first: applied without the current
-//     log, it would put jobs back to an earlier step.
-//   - After step 5, only the state file is left.
-//
-// Without logs there is nothing to do after step 1. Without a state file the run is empty and the logs are only
-// deleted: they have the jobs that were updated, but not the ones still waiting, so they don't make a run.
-func (w *JsonSerializer[OC, JC]) recoverRun() error {
+// newSerializerFor works out where the files go and does nothing on disk. The logs are next to the state file and
+// named after it: for .../run.json they are .../run.incremental.jsonl and .../run.incremental.sealed.000001.jsonl.
+func newSerializerFor[OC, JC any](stateFilePath string) *JsonSerializer[OC, JC] {
+	withoutExt := strings.TrimSuffix(stateFilePath, filepath.Ext(stateFilePath))
+	return &JsonSerializer[OC, JC]{
+		stateFilePath:  stateFilePath,
+		currentLogPath: withoutExt + ".incremental.jsonl",
+		oldLogPath:     withoutExt + ".incremental.sealed.000001.jsonl",
+	}
+}
+
+// loadRun reads the run at startup: the state file, then the updates in the old log and in the current log. It
+// changes nothing on disk. It returns the steps that do, which leave only the state file, with everything in it.
+func (w *JsonSerializer[OC, JC]) loadRun() (steps []func() error, err error) {
 	logs, err := w.leftoverLogs()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	run, found, err := w.readRun(logs)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	w.run = run
-
-	if found && len(logs) > 0 {
-		snap, err := w.snapshotRun()
-		if err != nil {
-			return err
-		}
-		if err := w.writeStateFile(snap); err != nil {
-			return err
-		}
+	if !found {
+		// The logs have the jobs that were updated, but not the ones still waiting, so they don't make a run.
+		return deleteSteps(logs...), nil
 	}
+	if len(logs) == 0 {
+		return nil, nil
+	}
+	snap, err := w.snapshotRun()
+	if err != nil {
+		return nil, err
+	}
+	return w.saveSteps(snap, logs...), nil
+}
+
+// saveSteps returns the steps that write snap to the state file and then delete the logs, oldest first. Every update
+// in those logs must be in snap. A full write uses them, and so does a start that finds logs.
+//
+// The program may be killed at any point, any number of times. The next start always gets the same run:
+//
+//   - Before the rename, the state file and the logs are as they were, and a .tmp file is never read.
+//   - After the rename, the state file has every update in the logs. Applying them again changes nothing: each
+//     line holds a whole job, and the last line for a job is what the state file already has.
+//   - The old log is deleted first. If only the current log were deleted, applying the old one would put jobs back
+//     to an earlier step.
+func (w *JsonSerializer[OC, JC]) saveSteps(snap *savedRun[OC], logs ...string) []func() error {
+	steps := []func() error{
+		func() error { return w.writeTmpFile(snap) },
+		w.renameTmpFile,
+	}
+	return append(steps, deleteSteps(logs...)...)
+}
+
+// deleteSteps returns one step for each log, which deletes it if it is there. A full write has no old log if no job
+// was updated before it.
+func deleteSteps(logs ...string) []func() error {
+	var steps []func() error
 	for _, path := range logs {
-		if err := os.Remove(path); err != nil {
+		steps = append(steps, func() error {
+			if err := os.Remove(path); !os.IsNotExist(err) {
+				return err
+			}
+			return nil
+		})
+	}
+	return steps
+}
+
+// runSteps runs the steps in order and stops at the first error.
+func runSteps(steps []func() error) error {
+	for _, step := range steps {
+		if err := step(); err != nil {
 			return err
 		}
 	}
@@ -379,9 +408,8 @@ func (w *JsonSerializer[OC, JC]) fullWrite() error {
 	return w.finishFullWrite(snap)
 }
 
-// startFullWrite is the quick first half of a full write: it takes a snapshot of the run, makes the current log the
-// old log, and starts a new current log. Every update in the old log is also in the snapshot, so the old log
-// can go once the snapshot is on disk.
+// startFullWrite is the quick first half of a full write: it takes a snapshot of the run and starts a new log. Every
+// update in the old log is also in the snapshot, so the old log can go once the snapshot is on disk.
 // The caller must hold fullWriteMu and logMu, and pass the snapshot to finishFullWrite.
 func (w *JsonSerializer[OC, JC]) startFullWrite() (*savedRun[OC], error) {
 	if w.stopErr != nil {
@@ -391,35 +419,33 @@ func (w *JsonSerializer[OC, JC]) startFullWrite() (*savedRun[OC], error) {
 	if err != nil {
 		return nil, w.stop(err)
 	}
+	if err := w.startNewLog(); err != nil {
+		return nil, w.stop(fmt.Errorf("start new log: %w", err))
+	}
+	return snap, nil
+}
+
+// startNewLog makes the current log the old log and opens a new current log. The caller must hold logMu.
+func (w *JsonSerializer[OC, JC]) startNewLog() error {
 	// The name of the old log is free: the last full write deleted its old log, or it failed and we never get here.
 	// There is no current log if no job has been updated yet.
 	if w.currentLog != nil {
 		if err := w.currentLog.Close(); err != nil {
-			return nil, w.stop(fmt.Errorf("close log: %w", err))
+			return err
 		}
 		w.currentLog = nil
 		if err := os.Rename(w.currentLogPath, w.oldLogPath); err != nil {
-			return nil, w.stop(fmt.Errorf("rename current log to old log: %w", err))
+			return err
 		}
 	}
-	if err := w.openCurrentLog(); err != nil {
-		return nil, w.stop(fmt.Errorf("start new log: %w", err))
-	}
-	return snap, nil
+	return w.openCurrentLog()
 }
 
 // finishFullWrite is the slow second half of a full write: it writes the snapshot to the state file, then deletes
 // the old log. If the write fails, both logs stay on disk for the next start to apply.
 // The caller must hold fullWriteMu but not logMu, so that updates can be logged in the meantime.
 func (w *JsonSerializer[OC, JC]) finishFullWrite(snap *savedRun[OC]) error {
-	err := w.writeStateFile(snap)
-	if err == nil {
-		err = os.Remove(w.oldLogPath)
-		if os.IsNotExist(err) { // there was nothing in the log when this write started
-			err = nil
-		}
-	}
-	if err != nil {
+	if err := runSteps(w.saveSteps(snap, w.oldLogPath)); err != nil {
 		w.logMu.Lock()
 		defer w.logMu.Unlock()
 		return w.stop(fmt.Errorf("write state file: %w", err))
@@ -441,9 +467,8 @@ func (w *JsonSerializer[OC, JC]) snapshotRun() (*savedRun[OC], error) {
 	return &savedRun[OC]{Name: w.run.Name, Jobs: maps.Clone(w.run.encoded), Overall: w.run.Overall}, nil
 }
 
-// writeStateFile writes snap to the state file. It writes a .tmp file and renames it over the state file at the end,
-// so a crash at any point leaves either the previous state file or the new one, never half of one.
-func (w *JsonSerializer[OC, JC]) writeStateFile(snap *savedRun[OC]) error {
+// writeTmpFile writes snap to the .tmp file, so that a crash can't leave half a state file.
+func (w *JsonSerializer[OC, JC]) writeTmpFile(snap *savedRun[OC]) error {
 	tmpPath := w.stateFilePath + ".tmp"
 	dir := filepath.Dir(w.stateFilePath)
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -464,10 +489,12 @@ func (w *JsonSerializer[OC, JC]) writeStateFile(snap *savedRun[OC]) error {
 		f.Close()
 		return err
 	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, w.stateFilePath); err != nil {
+	return f.Close()
+}
+
+// renameTmpFile makes the .tmp file the new state file, in one go.
+func (w *JsonSerializer[OC, JC]) renameTmpFile() error {
+	if err := os.Rename(w.stateFilePath+".tmp", w.stateFilePath); err != nil {
 		return err
 	}
 	slog.Debug("state file written", "file", w.stateFilePath)

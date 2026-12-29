@@ -3,7 +3,9 @@ package jorb
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -285,22 +287,50 @@ func TestJsonSerializer_OldLogIsKeptUntilStateFileIsReplaced(t *testing.T) {
 	require.Equal(t, 2, run2.Jobs["a"].C.Count)
 }
 
+// halfWriter writes half of what it gets and then fails, like a disk that fills up.
+type halfWriter struct{ io.WriteCloser }
+
+func (h halfWriter) Write(data []byte) (int, error) {
+	n, err := h.WriteCloser.Write(data[:len(data)/2])
+	return n, errors.Join(errors.New("disk full"), err)
+}
+
+// A log write that fails partway must stop saving and leave the files alone. The next start must say which line is
+// cut off, and deleting that line must bring back everything saved before it.
 func TestJsonSerializer_FailedLogWriteStopsSaving(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	ws, run, err := NewJsonSerializer[MyOverallContext, MyJobContext](filepath.Join(dir, "state.json"))
+	path, log := filepath.Join(dir, "state.json"), filepath.Join(dir, "state.incremental.jsonl")
+	ws, run, err := NewJsonSerializer[MyOverallContext, MyJobContext](path)
 	require.NoError(t, err)
-	run.UpdateJob(walJob("a", 1))
-	require.NoError(t, ws.JobUpdate(run.Jobs["a"]))
+	update := func(count int) error {
+		run.UpdateJob(walJob("a", count))
+		return ws.JobUpdate(run.Jobs["a"])
+	}
+	require.NoError(t, update(1))
 	waitForFullWrite(ws)
+	ws.fullWriteMu.Lock() // no full write can start, so the next updates stay in the log
+	require.NoError(t, update(2))
+	whole, err := os.ReadFile(log)
+	require.NoError(t, err)
 
-	require.NoError(t, ws.currentLog.Close()) // makes the next write to the log fail
+	file := ws.currentLog
+	ws.currentLog = halfWriter{file}
+	require.ErrorContains(t, update(3), "write to log: disk full")
 	before := copyDir(t, dir)
-	run.UpdateJob(walJob("a", 2))
-	require.ErrorContains(t, ws.JobUpdate(run.Jobs["a"]), "write to log")
-	require.ErrorContains(t, ws.JobUpdate(run.Jobs["a"]), "write to log")
-	require.ErrorContains(t, ws.Close(), "write to log")
+	ws.currentLog = file // saving stays stopped, even though writing would work again
+	require.ErrorContains(t, update(4), "write to log: disk full")
+	ws.fullWriteMu.Unlock()
+	require.ErrorContains(t, ws.Close(), "write to log: disk full")
 	requireSameFiles(t, before, dir)
+
+	_, _, err = NewJsonSerializer[MyOverallContext, MyJobContext](path)
+	require.ErrorContains(t, err, log+": line 2")
+	requireSameFiles(t, before, dir)
+	require.NoError(t, os.WriteFile(log, whole, 0600))
+	_, run, err = NewJsonSerializer[MyOverallContext, MyJobContext](path)
+	require.NoError(t, err)
+	require.Equal(t, 2, run.Jobs["a"].C.Count)
 }
 
 func TestJsonSerializer_WritesFailAfterClose(t *testing.T) {
