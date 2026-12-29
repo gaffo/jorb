@@ -14,7 +14,8 @@ type Serializer[OC any, JC any] interface {
 	Deserialize() (*Run[OC, JC], error)
 }
 
-// NilSerializer is a no-op [Serializer]: it does not persist to disk.
+// NilSerializer is a [Serializer] that saves nothing, so a run is lost when the program ends. It is used when
+// [NewProcessor] gets no serializer.
 type NilSerializer[OC any, JC any] struct{}
 
 // JobUpdate does nothing and never fails.
@@ -22,6 +23,7 @@ func (n *NilSerializer[OC, JC]) JobUpdate(jobs ...Job[JC]) error {
 	return nil
 }
 
+// Deserialize panics, because there is never a saved run to load.
 func (n *NilSerializer[OC, JC]) Deserialize() (*Run[OC, JC], error) {
 	panic("not implemented, shouldn't be called")
 }
