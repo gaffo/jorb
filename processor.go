@@ -382,16 +382,19 @@ func (p *Processor[AC, OC, JC]) process(ctx context.Context, r *Run[OC, JC], wg 
 func (p *Processor[AC, OC, JC]) handleReturn(r *Run[OC, JC], completedJob Return[JC]) bool {
 	p.stateStorage.runNextWaitingJob(completedJob.PriorState)
 
-	// Kicked jobs are named after their parent and position, so a parent that runs again after a crash adds no
-	// duplicate entries to the run, but kicks that were already saved can run as well as the new ones.
+	// Kicked jobs are named after their parent and numbered in order, counting every job the parent has ever
+	// kicked. The count is saved with the parent, so a parent that runs again after a crash gives its kicks the
+	// same names and adds no duplicate entries to the run. Kicks that were already saved can run as well as the
+	// new ones.
 	kicked := make([]Job[JC], 0, len(completedJob.KickRequests)+1)
-	for idx, kickRequest := range completedJob.KickRequests {
+	for _, kickRequest := range completedJob.KickRequests {
 		kicked = append(kicked, Job[JC]{
-			Id:          fmt.Sprintf("%s->%d", completedJob.Job.Id, idx),
+			Id:          fmt.Sprintf("%s->%d", completedJob.Job.Id, completedJob.Job.KickCount),
 			C:           kickRequest.C,
 			State:       kickRequest.State,
 			StateErrors: map[string][]string{},
 		})
+		completedJob.Job.KickCount++
 	}
 	// The parent goes last because a crash can cut the log short. If any kick is missing, so is the parent's
 	// new state, and on restart the parent runs again and kicks them all.
