@@ -325,7 +325,10 @@ main:
   serializer.Close()
 ```
 
-**This is the trick:** almost everything starts out as `terminal: true`, so jobs that get there just wait. Once you've written the code for a state, you turn it on with `terminal: false`, and on the next run all of the jobs waiting there continue.
+**This is the trick:** almost everything starts out as `terminal: true`, so jobs that get there just wait. 
+Once you've written the code for a state, you turn it on with `terminal: false`, and on the next run all of the 
+jobs waiting there continue.
+// CR: we also leverage concurrency: 1 to work on one of these at a time
 
 Cool, now just implement `listFiles`. It walks down the list of the OC's bucket and path, one page per call, and kicks a `ProcessPage` job for each page:
 
@@ -341,7 +344,8 @@ listFiles(ctx, ac, oc, jc):
   return jc, ListFilesComplete, kicks
 ```
 
-And run the app... the app will do all of the S3 listing for you, which is non trivial, and it will save all that goodness to the state file, page by page.
+And run the app... the app will do all of the S3 listing for you, which is non trivial, and it will save all 
+that goodness to the state file, page by page.
 
 REAL PROGRESS IS BEING MADE!
 
@@ -356,7 +360,9 @@ ProcessPageComplete:
   terminal: true
 ```
 
-If you were a human you'd just implement a stub of `processPage`, start the app in a debugger (once all the pages are listed) and then see what we got back in the pages. Having `concurrency: 1` lets you have just one of these in the debugger at once.
+If you were a human you'd just implement a stub of `processPage`, start the app in a debugger 
+(once all the pages are listed) and then see what we got back in the pages. 
+Having `concurrency: 1` lets you have just one of these in the debugger at once.
 
 If you were an AI you'd likely know the structure of the pages and could implement `processPage` more fully...
 
@@ -368,7 +374,10 @@ processPage(ctx, ac, oc, jc):
   return jc, ProcessPageComplete, kicks
 ```
 
-Cool, run this in the debugger and see that it's working and you get one of these pages done... or if you're an AI, run it and kill it (killing is safe: finished jobs are saved, and the ones that were running just run again) and check `run.json` to see if it's processing well. After a kill the newest jobs can still be in the log next to it, see [Persistence](#persistence-jsonserializer).
+Cool, run this in the debugger and see that it's working and you get one of these pages done... 
+or if you're an AI, run it and kill it (killing is safe: finished jobs are saved, and the ones that were 
+running just run again) and check `run.json` to see if it's processing well. 
+After a kill the newest jobs can still be in the log next to it, see [Persistence](#persistence-jsonserializer).
 
 Now let's kick `ProcessPage` up to a concurrency like 100 and let it rip...
 
@@ -394,7 +403,8 @@ FetchFile-UnknownError:
   terminal: true
 ```
 
-And just route anything to that... Once you know what to do with them, [move those jobs back](#moving-jobs-to-another-state) to `FetchFile`.
+And just route anything to that... Once you know what to do with them, 
+[move those jobs back](#moving-jobs-to-another-state) to `FetchFile`.
 
 For stuff you do know how to do, just write the file out to the output path and go on:
 
@@ -415,6 +425,8 @@ fetchFile(ctx, ac, oc, jc):
 
   return jc, ExtractFile
 ```
+
+// CR: Add notes about how you can look at the unknown errors and the error that is in the list to see what all went wrong
 
 The S3 client is in the AC, because all jobs share it. The rename comes last, so a file at `localPath` is always a whole one. If you kill the app halfway through a download, the job just runs again and writes over the half file.
 
