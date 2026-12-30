@@ -15,7 +15,7 @@ Use it for a big batch of work that fits on one machine, for example:
 - **Thousands of LLM or other API calls** that have to stay under a rate limit.
 - **Crawls and API syncs** where one listing call starts a job per page or item.
 - **Code changes across many repos:** check out, edit, build, commit, open a review, then watch its status, with different limits on each state.
-- **Crunching through lots of S3 data and summarizing** jorb was originally built to pull tons of access logs from s3 and yank out url parameters and collate all of that into files to power load tests with real data. It's re-entrant and high throughput nature made that a breeze and very fast.
+- **Crunching through lots of S3 data and summarizing it.** jorb was originally built to pull tons of access logs from S3, yank out the URL parameters and collate all of that into files to power load tests with real data. Its re-entrant and high throughput nature made that a breeze and very fast.
 
 Use something else when:
 
@@ -77,9 +77,9 @@ runPrompt(ctx, clients, settings, job):
 
 Real programs built this way:
 
+- [`examples/simplejob`](examples/simplejob/main.go) is the one to start with: a small program with kicks, a rate limit and a status listener.
 - [`examples/llm_batch`](examples/llm_batch/main.go) sends 1000 prompts to a fake LLM. Try `go run ./examples/llm_batch` in a clone of this repo, stop it with Ctrl-C, and run it again.
 - [`examples/aimd`](examples/aimd/main.go) shows adaptive rate limiting on its own.
-- [`example_test.go`](example_test.go) has small examples of a basic workflow, kicks and rate limiting.
 - The tests in [`processor_test.go`](processor_test.go) cover most edge cases.
 
 # Concepts
@@ -171,7 +171,7 @@ The state file is just a JSON file, so it's trivial to move jobs in bulk from a 
 
 If you need to reset a field in your own data, do it the same way: "set `Answer` to empty for every job in state `done`" is a quick job for a script or an LLM.
 
-Stop the program before you edit the file. After a crash, a `kill -9` or a second Ctrl-C, some updates can still be in a log next to it, and the next start would apply those on top of your edit. Both examples have a `--recover` flag for this: it loads the run, calls `Close()` to write it all to the state file, and exits.
+Stop the program before you edit the file. After a crash, a `kill -9` or a second Ctrl-C, some updates can still be in a log next to it, and the next start would apply those on top of your edit. `llm_batch` and `aimd` have a `--recover` flag for this: it loads the run, calls `Close()` to write it all to the state file, and exits.
 
 ## Holding jobs in a state
 You can set `Terminal: true` on a state that is fully filled out, with its Exec and everything. Its jobs then wait there instead of running. Set it back to `false` on a later run and they continue.
@@ -260,115 +260,182 @@ If you don't need to resume, make the run with `jorb.NewRun` and use `NilSeriali
 This does all the work: construct it with an app context and states, then `Exec` a run. It blocks until processing finishes, invoking exec functions, JSON persistence, and the status listener as needed.
 
 # The Zen of Jorb
-Jorb lets you incrementally write large batch jobs while also making progress on those jobs. 
-Lets take an example of pulling and aggregating TB of ALB log files from S3 and aggregating it into a few gigs, where there are around 100k 100MB gzipped files, and yes this could be done with athena now. 
+Jorb lets you incrementally write large batch jobs while also making progress on those jobs.
+
+Let's take an example: pulling TBs of ALB log files from S3 and aggregating them into a few gigs. There are around 100k gzipped files of 100MB each, and yes, this could be done with Athena now.
+
 This problem is quite large and has several bottlenecks:
-* Your network pipe, eg you can't pull TB of data at once
-* S3 rate limits, eg you can't issue 100k concurrent reads
-* Your local disk size, ram, and cpu speed
+* Your network pipe, eg you can't pull TBs of data at once
+* S3 rate limits, eg you can't issue 100k reads at once
+* Your local disk size, RAM, and CPU speed
 
 The first step would be to just list all of the files... This might actually take quite a while.
 
 So write a new jorb application that starts on this problem. You know that you have at least these phases:
-* List files 
-* ProcessPage
+* List files
+* Process each page of the list
 * Fetch file
-* Read file and extract wanted data to an output
+* Read file and extract the wanted data to an output
 * Delete file
 * Aggregate all of the data into one file
-  
-Yes this sounds like a map reduce but bear with me.
 
-So lets write a main, the first thing the main should do is make a state that is simple like this:
-STATE_NEW: 
-  processor: listFiles
-  concurrency: 1
-  terminal: false
-ProcessPage:
-  terminal: true
-FetchFile:
-  terminal: true
-ExtractFile:
-  terminal: true
-DeleteFile:
+Yes, this sounds like a map reduce, but bear with me.
+
+So let's write a main. The first thing it needs is a list of states, as simple as this:
+
+```
+states:
+  TRIGGER_STATE_NEW:
+    exec: listFiles
+    concurrency: 1
+    terminal: false
+  ListFilesComplete:
     terminal: true
+  ListFiles-UnknownError:
+    terminal: true
+  ProcessPage:
+    terminal: true
+  FetchFile:
+    terminal: true
+  ExtractFile:
+    terminal: true
+  DeleteFile:
+    terminal: true
+
+AC:
+  s3: the S3 client
 
 OC:
   s3Bucket: string
   path: string
   tmpDir: string
+
 JC:
-  pageJson: interface{}
+  nextPage: string    // where listFiles goes on, empty for the first page
+  pageJson: raw JSON  // one page of the list, as JSON
   filePath: string
   localPath: string
 
-Cool, now just implement listFiles, which should walk down the list of the OC's bucket and path in pages and kick a ProcessPage for each page with pageJson being the list results for the pages
-And run the app... the app will do all of the s3 listing for you which is non trivial and it will save all that goodness to the state file.
+main:
+  serializer, run = NewJsonSerializer("run.json")
+  if run.IsEmpty():
+    run.Overall = OC(s3Bucket, path, tmpDir)
+    run.AddJob(JC())  // just one, it starts in TRIGGER_STATE_NEW
+  processor.Exec(ctx, run)
+  serializer.Close()
+```
+
+**This is the trick:** almost everything starts out as `terminal: true`, so jobs that get there just wait. Once you've written the code for a state, you turn it on with `terminal: false`, and on the next run all of the jobs waiting there continue.
+
+Cool, now just implement `listFiles`. It walks down the list of the OC's bucket and path, one page per call, and kicks a `ProcessPage` job for each page:
+
+```
+listFiles(ctx, ac, oc, jc):
+  page, err = ac.s3.list(ctx, oc.s3Bucket, oc.path, jc.nextPage)
+  if err:
+    return jc, ListFiles-UnknownError, err
+  kicks = [ JC(pageJson: page) in ProcessPage ]
+  if page has a next page:
+    jc.nextPage = page.nextPage
+    return jc, TRIGGER_STATE_NEW, kicks
+  return jc, ListFilesComplete, kicks
+```
+
+And run the app... the app will do all of the S3 listing for you, which is non trivial, and it will save all that goodness to the state file, page by page.
 
 REAL PROGRESS IS BEING MADE!
 
-Now while that's running you can start implemeting on ProcessPage... 
+Now while that's running you can start implementing `ProcessPage`...
 
+```
 ProcessPage:
-  terminal: false
-  processor: processPage
+  exec: processPage
   concurrency: 1
+  terminal: false
 ProcessPageComplete:
   terminal: true
+```
 
-If you were a human you'd just implement a stub of processPage, start the app in a debugger (once all the pages are listed) and then see what we got back in list pages. Having concurrecny 1 lets you have just one of these in the debugger at once.
+If you were a human you'd just implement a stub of `processPage`, start the app in a debugger (once all the pages are listed) and then see what we got back in the pages. Having `concurrency: 1` lets you have just one of these in the debugger at once.
 
-If you were an ai youd likely know the structure of the pages and you could more fully implement ProcessPage...
+If you were an AI you'd likely know the structure of the pages and could implement `processPage` more fully...
 
-processPage() {
+```
+processPage(ctx, ac, oc, jc):
   kicks = []
-  for file in page {
-    kicks.append(jc(state: TetchFile, filePath:file.path,localPath: oc.tmpDir + file.path)
-  }
-  return ProcessPageComplete, kicks
-}
+  for file in jc.pageJson:
+    kicks.append( JC(filePath: file.path, localPath: oc.tmpDir + "/" + file.path) in FetchFile )
+  return jc, ProcessPageComplete, kicks
+```
 
-cool, run this in the debugger and see that it's working and you get one of these pages done... or if you're an ai run it and kill it (killing is safe) and check the run.json and see if it's processing well
+Cool, run this in the debugger and see that it's working and you get one of these pages done... or if you're an AI, run it and kill it (killing is safe: finished jobs are saved, and the ones that were running just run again) and check `run.json` to see if it's processing well. After a kill the newest jobs can still be in the log next to it, see [Persistence](#persistence-jsonserializer).
 
-now lets kick ProcesPage up to concurrency like 100 and let it rip...
+Now let's kick `ProcessPage` up to a concurrency like 100 and let it rip...
 
-now you can start on fetch file, that's more complicated.
+Now you can start on `fetchFile`, that's more complicated.
 
+```
 ProcessPage:
   concurrency: 100
 
 FetchFile:
+  exec: fetchFile
   concurrency: 1
-  processor: fetchFile
+  rateLimit: AIMD(10, 1, 500)  // start, min and max calls per second. You theorize that S3 lets you do up to 500
   terminal: false
-  rateLimit: AIMD(1, 500, 1) // you theorize that you can get up to 500 concurrent fetches from s3
+```
 
-Do the same, trivially implemnt fetcchFile... run it in the debugger concurrency 1... start implementing your way through all of the code
+Do the same: trivially implement `fetchFile`, run it in the debugger with `concurrency: 1`, and start implementing your way through all of the code.
+
 If you have errors you don't know how to deal with, make a new state for them:
-FetchFile_UnknownError:
+
+```
+FetchFile-UnknownError:
   terminal: true
+```
 
-And just route anything to that... 
+And just route anything to that... Once you know what to do with them, [move those jobs back](#moving-jobs-to-another-state) to `FetchFile`.
 
-For stuff you do know how to do, just writ ehte file out to the output path and go on
+For stuff you do know how to do, just write the file out to the output path and go on:
 
-// CR: please stuff an example like processPage in here with pseudo code for fetching from S3 and writing to a file
+```
+fetchFile(ctx, ac, oc, jc):
+  body, err = ac.s3.get(ctx, oc.s3Bucket, jc.filePath)
+  if err is a rate limit:                       // S3 calls it "503 Slow Down"
+    return jc, FetchFile, RateLimitError(err)   // AIMD slows down, and this job tries again
+  if err:
+    return jc, FetchFile-UnknownError, err
 
-While you are debugging, the pages are still being converted to jobs... 
+  err = write body to jc.localPath + ".tmp"     // make the folders, and replace a .tmp from an earlier try
+  if err:
+    return jc, FetchFile-UnknownError, err
+  err = rename jc.localPath + ".tmp" to jc.localPath
+  if err:
+    return jc, FetchFile-UnknownError, err
 
-REAL PROGRESS IS BEING MADE
+  return jc, ExtractFile
+```
 
-Now you've got it implemented, 
+The S3 client is in the AC, because all jobs share it. The rename comes last, so a file at `localPath` is always a whole one. If you kill the app halfway through a download, the job just runs again and writes over the half file.
 
+While you are debugging, the pages are still being converted to jobs... (a breakpoint pauses everything, but they go on as soon as you let go of it).
+
+REAL PROGRESS IS BEING MADE!
+
+Now you've got it implemented, so turn it up:
+
+```
 FetchFile:
-  concurrency: 30 // what you think your machine can handle, AIMD will take care of the rest
+  concurrency: 30  // what you think your machine can handle, AIMD will take care of S3's limit
+```
 
-Now you start on Extract... same deal concurrency 1... and start the app in the debugger... while you're figuring out how to extract, the system is pulling tons of data from S3
-And everythign is re-entrant an safe.
+Now you start on `ExtractFile`... same deal, `concurrency: 1`, and start the app in the debugger... While you're figuring out how to extract, the system is pulling tons of data from S3. And everything is re-entrant and safe. Just keep an eye on your disk: if it fills up before `ExtractFile` and `DeleteFile` can keep up, set `FetchFile` back to `terminal: true` for a while.
 
-REALLY REAL PROGRESS IS BEING MADE
+REALLY REAL PROGRESS IS BEING MADE!
 
-the rest is an exercise for the reader.
+The rest is an exercise for the reader. Two hints:
+* `DeleteFile` is the same deal again, and ends in a `Done` state. A file that is already gone is fine.
+* Aggregating isn't a state, because it needs all of the files. Let `extractFile` write one small output file per job, and put them together in main once every file's job is in `Done`.
 
 # Other Notes
 This is beta software. I am point releasing it every breaking change at the v0.0.x level. 

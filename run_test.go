@@ -1,3 +1,5 @@
+// Tests for Run on its own, without a processor.
+
 package jorb
 
 import (

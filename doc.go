@@ -8,6 +8,6 @@ across many repositories. If the work has to run on more than one machine, or
 survive losing the machine, use something else.
 
 The README at https://github.com/gaffo/jorb is the manual. For complete programs,
-see examples/llm_batch and examples/aimd in the repository.
+see examples/simplejob, examples/llm_batch and examples/aimd in the repository.
 */
 package jorb

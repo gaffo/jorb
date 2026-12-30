@@ -6,3 +6,4 @@
 # Files the examples write
 llm_batch.*
 aimd.state.*
+simplejob.state.*

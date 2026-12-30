@@ -1,3 +1,6 @@
+// Tests for how the processor runs jobs: moving them between states, concurrency, rate limits, timeouts, status updates and
+// resuming a saved run.
+
 package jorb
 
 import (
@@ -1669,6 +1672,46 @@ func TestTimeout_RecordsErrorOnTriggeringState(t *testing.T) {
 	require.Len(t, job.StateErrors[STATE_MIDDLE], 1,
 		"timeout error should be recorded against the state that triggered Exec")
 	assert.Contains(t, job.StateErrors[STATE_MIDDLE][0], "timed out after 50ms")
+}
+
+// A state can be turned off by making it terminal, even though it has an Exec: its jobs then wait there. This protects
+// that they continue once a later run turns it on again.
+func TestProcessor_JobsContinueWhenTerminalIsTurnedOff(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "run.json")
+	sent := 0
+	runOnce := func(hold bool) string {
+		states := []State[MyAppContext, MyOverallContext, MyJobContext]{
+			{TriggerState: TRIGGER_STATE_NEW, Concurrency: 1, Exec: func(_ context.Context, _ MyAppContext, _ MyOverallContext, jc MyJobContext) (MyJobContext, string, []KickRequest[MyJobContext], error) {
+				return jc, "send", nil, nil
+			}},
+			{TriggerState: "send", Concurrency: 1, Terminal: hold, Exec: func(_ context.Context, _ MyAppContext, _ MyOverallContext, jc MyJobContext) (MyJobContext, string, []KickRequest[MyJobContext], error) {
+				sent++
+				return jc, STATE_DONE, nil, nil
+			}},
+			{TriggerState: STATE_DONE, Terminal: true},
+		}
+		ws, r, err := NewJsonSerializer[MyOverallContext, MyJobContext](path)
+		require.NoError(t, err)
+		require.Equal(t, hold, r.IsEmpty()) // the second run must find the saved job
+		if hold {
+			r.AddJob(MyJobContext{})
+		}
+		p, err := NewProcessor(MyAppContext{}, states, ws, nil)
+		require.NoError(t, err)
+		require.NoError(t, p.Exec(context.Background(), r))
+		require.NoError(t, ws.Close())
+		require.Len(t, r.Jobs, 1)
+		for _, j := range r.Jobs {
+			return j.State
+		}
+		return ""
+	}
+
+	require.Equal(t, "send", runOnce(true))
+	require.Equal(t, 0, sent)
+	require.Equal(t, STATE_DONE, runOnce(false))
+	require.Equal(t, 1, sent)
 }
 
 // TestTimeout_OnTerminalStateIsIgnored verifies that a Timeout set on a

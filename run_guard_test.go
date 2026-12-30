@@ -1,3 +1,5 @@
+// Tests that jobs can only be added while a run is executing by kicking them.
+
 package jorb
 
 import (

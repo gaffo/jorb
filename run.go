@@ -1,3 +1,5 @@
+// Run, which holds all the jobs of one batch: making one, adding jobs to it and updating them.
+
 package jorb
 
 import (
@@ -158,7 +160,6 @@ func (r *Run[OC, JC]) AddJob(jc JC) {
 	r.addJobWithState(jc, TRIGGER_STATE_NEW)
 }
 
-// CR: update all of the examples to use this function
 // IsEmpty reports whether the run has no jobs. After [NewJsonSerializer] that means there is no saved run to
 // resume, so the program should add its jobs.
 func (r *Run[OC, JC]) IsEmpty() bool {

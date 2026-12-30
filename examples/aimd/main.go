@@ -32,7 +32,6 @@ type JobContext struct {
 	Value int
 }
 
-// CR: for recover only do we need all the cermony of the states / etc... or could we have a simple jorb function that can do a recovery with a function on serializer... eg if recover : josnSerializer.recover(statefile) && exit this should prolly happen in a new PR along with the comments in the llm_batch example
 func main() {
 	recoverOnly := flag.Bool("recover", false, "bring the state file up to date after a crash or a kill, then exit")
 	flag.Parse()
@@ -43,7 +42,9 @@ func main() {
 	// The first Ctrl-C cancels ctx, which makes Exec return. A second one ends the program at once,
 	// without closing the serializer.
 	ctx, stop := jorb.ContextWithSignals(context.Background())
-	// CR: what happens if we don't defer stop?
+	// stop cancels ctx and gives Ctrl-C its normal effect back. Without it nothing would change here, because the
+	// program ends right after Exec. A program that goes on for a while should call stop when Exec returns. If it
+	// doesn't, and there was no Ctrl-C yet, the first one only cancels ctx and it takes a second one to end the program.
 	defer stop()
 
 	states := []jorb.State[AppContext, OverallContext, JobContext]{
@@ -91,7 +92,7 @@ func main() {
 	}
 
 	p, err := jorb.NewProcessor(AppContext{}, states, serializer, &jorb.NilStatusListener{})
-	// This can error if you have incorrectly configured the state machine or jobs
+	// This can error if you have incorrectly configured the states, like one without an Exec.
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -100,7 +101,6 @@ func main() {
 	execErr := p.Exec(ctx, run)
 
 	// Write the whole run to the state file. Only do this once Exec has returned, never while it is running.
-	// CR: it's odd that we have to close the serializer ourselves, should this be part of p.Exec and make Close safe to double call?
 	if err := serializer.Close(); err != nil {
 		log.Fatal(err)
 	}

@@ -1,3 +1,6 @@
+// Tests for how JsonSerializer saves a run while it executes: the log, the full writes in the background, failed writes
+// and Close.
+
 package jorb
 
 import (

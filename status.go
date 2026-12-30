@@ -1,3 +1,5 @@
+// StatusListener, which a program can use to show how a run is going.
+
 package jorb
 
 // StatusListener is an interface that defines a method for receiving status updates.
