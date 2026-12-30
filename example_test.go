@@ -10,6 +10,7 @@ import (
 	"github.com/gaffo/jorb"
 )
 
+// CR: Why is this not in examples/simple or whatever
 // States used by the examples, besides jorb.TRIGGER_STATE_NEW.
 const (
 	stateFetch  = "fetch"

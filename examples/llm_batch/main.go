@@ -77,6 +77,7 @@ type Job struct {
 }
 
 func main() {
+	// CR: kinda feels like we should have some standard flags for Jorb that can be added... like jorb.StandardFlags, and also jorb.HandleStandardFlags that might do recover and also let us do shit like move things from state to state... but don't do this here this should be it's own PR
 	recoverOnly := flag.Bool("recover", false, "bring the state file up to date after a crash or a kill, then exit")
 	flag.Parse()
 
@@ -106,7 +107,7 @@ func main() {
 		// A terminal state is where a job stops. It needs no Exec, because its jobs are not run any more, and
 		// the run is finished once every job is in a terminal state.
 		{TriggerState: stateDone, Terminal: true},
-		// Errors get their own terminal states, so you can see what went wrong and move those jobs back later.
+		// Errors should get their own terminal states, so you can see what went wrong and re-queue these jobs later via editing the json file
 		{TriggerState: stateRunPromptTimeout, Terminal: true},
 		{TriggerState: stateRunPromptUnknownError, Terminal: true},
 	}

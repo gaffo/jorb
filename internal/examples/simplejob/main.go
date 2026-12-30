@@ -13,6 +13,8 @@ import (
 	"github.com/gaffo/jorb"
 )
 
+// CR: this seems redundant with example_test...should this just be merged with that and maybe just be examples/simplejob? and buffed up like example_test and the others?
+
 type oc struct{}
 type ac struct{}
 type jc struct{}

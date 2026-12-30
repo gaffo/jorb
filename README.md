@@ -15,12 +15,12 @@ Use it for a big batch of work that fits on one machine, for example:
 - **Thousands of LLM or other API calls** that have to stay under a rate limit.
 - **Crawls and API syncs** where one listing call starts a job per page or item.
 - **Code changes across many repos:** check out, edit, build, commit, open a review, then watch its status, with different limits on each state.
+- **Crunching through lots of S3 data and summarizing** jorb was originally built to pull tons of access logs from s3 and yank out url parameters and collate all of that into files to power load tests with real data. It's re-entrant and high throughput nature made that a breeze and very fast.
 
 Use something else when:
 
 - the work has to run on several machines, or survive losing the machine or its disk
 - other services send in work all the time, instead of you starting a batch
-- the jobs don't all fit in memory
 - a short script with a loop would do
 
 # Why "concentrated" computing
@@ -259,8 +259,119 @@ If you don't need to resume, make the run with `jorb.NewRun` and use `NilSeriali
 # Processor
 This does all the work: construct it with an app context and states, then `Exec` a run. It blocks until processing finishes, invoking exec functions, JSON persistence, and the status listener as needed.
 
+# The Zen of Jorb
+Jorb lets you incrementally write large batch jobs while also making progress on those jobs. 
+Lets take an example of pulling and aggregating TB of ALB log files from S3 and aggregating it into a few gigs, where there are around 100k 100MB gzipped files, and yes this could be done with athena now. 
+This problem is quite large and has several bottlenecks:
+* Your network pipe, eg you can't pull TB of data at once
+* S3 rate limits, eg you can't issue 100k concurrent reads
+* Your local disk size, ram, and cpu speed
+
+The first step would be to just list all of the files... This might actually take quite a while.
+
+So write a new jorb application that starts on this problem. You know that you have at least these phases:
+* List files 
+* ProcessPage
+* Fetch file
+* Read file and extract wanted data to an output
+* Delete file
+* Aggregate all of the data into one file
+  
+Yes this sounds like a map reduce but bear with me.
+
+So lets write a main, the first thing the main should do is make a state that is simple like this:
+STATE_NEW: 
+  processor: listFiles
+  concurrency: 1
+  terminal: false
+ProcessPage:
+  terminal: true
+FetchFile:
+  terminal: true
+ExtractFile:
+  terminal: true
+DeleteFile:
+    terminal: true
+
+OC:
+  s3Bucket: string
+  path: string
+  tmpDir: string
+JC:
+  pageJson: interface{}
+  filePath: string
+  localPath: string
+
+Cool, now just implement listFiles, which should walk down the list of the OC's bucket and path in pages and kick a ProcessPage for each page with pageJson being the list results for the pages
+And run the app... the app will do all of the s3 listing for you which is non trivial and it will save all that goodness to the state file.
+
+REAL PROGRESS IS BEING MADE!
+
+Now while that's running you can start implemeting on ProcessPage... 
+
+ProcessPage:
+  terminal: false
+  processor: processPage
+  concurrency: 1
+ProcessPageComplete:
+  terminal: true
+
+If you were a human you'd just implement a stub of processPage, start the app in a debugger (once all the pages are listed) and then see what we got back in list pages. Having concurrecny 1 lets you have just one of these in the debugger at once.
+
+If you were an ai youd likely know the structure of the pages and you could more fully implement ProcessPage...
+
+processPage() {
+  kicks = []
+  for file in page {
+    kicks.append(jc(state: TetchFile, filePath:file.path,localPath: oc.tmpDir + file.path)
+  }
+  return ProcessPageComplete, kicks
+}
+
+cool, run this in the debugger and see that it's working and you get one of these pages done... or if you're an ai run it and kill it (killing is safe) and check the run.json and see if it's processing well
+
+now lets kick ProcesPage up to concurrency like 100 and let it rip...
+
+now you can start on fetch file, that's more complicated.
+
+ProcessPage:
+  concurrency: 100
+
+FetchFile:
+  concurrency: 1
+  processor: fetchFile
+  terminal: false
+  rateLimit: AIMD(1, 500, 1) // you theorize that you can get up to 500 concurrent fetches from s3
+
+Do the same, trivially implemnt fetcchFile... run it in the debugger concurrency 1... start implementing your way through all of the code
+If you have errors you don't know how to deal with, make a new state for them:
+FetchFile_UnknownError:
+  terminal: true
+
+And just route anything to that... 
+
+For stuff you do know how to do, just writ ehte file out to the output path and go on
+
+// CR: please stuff an example like processPage in here with pseudo code for fetching from S3 and writing to a file
+
+While you are debugging, the pages are still being converted to jobs... 
+
+REAL PROGRESS IS BEING MADE
+
+Now you've got it implemented, 
+
+FetchFile:
+  concurrency: 30 // what you think your machine can handle, AIMD will take care of the rest
+
+Now you start on Extract... same deal concurrency 1... and start the app in the debugger... while you're figuring out how to extract, the system is pulling tons of data from S3
+And everythign is re-entrant an safe.
+
+REALLY REAL PROGRESS IS BEING MADE
+
+the rest is an exercise for the reader.
+
 # Other Notes
-This is super alpha software. I am point releasing it every breaking change at the v0.0.x level. 
+This is beta software. I am point releasing it every breaking change at the v0.0.x level. 
 
 There are places where jorb just crashes if the app is in an invalid state. The nice thing
 is every job completion goes to the log, so you usually lose little information.

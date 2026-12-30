@@ -11,6 +11,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// CR: what value does this set of tests provide, should they be in here?
+// CR: there seems to be several other files with no stated purpose in the comments.
+
 type (
 	execFunc = func(context.Context, app, overall, job) (job, string, []jorb.KickRequest[job], error)
 	state    = jorb.State[app, overall, job]
