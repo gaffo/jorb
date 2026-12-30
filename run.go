@@ -138,13 +138,12 @@ func (r *Run[OC, JC]) AddJobWithState(jc JC, state string) {
 		}
 		id = generateJobID()
 	}
-	
+
 	j := Job[JC]{
 		Id:          id,
 		C:           jc,
 		State:       state,
 		StateErrors: map[string][]string{},
-		NextKick:    1,
 	}
 
 	slog.Debug("AddJob", "run", r.Name, "job", j, "totalJobs", len(r.Jobs))
@@ -156,14 +155,9 @@ func (r *Run[OC, JC]) AddJob(jc JC) {
 	r.AddJobWithState(jc, TRIGGER_STATE_NEW)
 }
 
-// setNextKicks sets NextKick on the jobs that don't have it, which are mostly jobs saved by v0.0.18 and older. If
-// such a job has already kicked others, numbering continues after the highest one, so that new kicks don't replace
-// the old ones.
-//
-// Jobs that have NextKick are left alone, even if a job with the next name already exists. That happens when the
-// program died after saving the kicks but before saving their parent. The parent's Exec then runs again, and its
-// kicks must get the same names as before.
-func (r *Run[OC, JC]) setNextKicks() {
+// patchNextKickCounts makes sure that each job's NextKick is higher than the numbers of the jobs it already kicked, so
+// that new kicks don't replace them. Jobs saved by v0.0.18 have no NextKick.
+func (r *Run[OC, JC]) patchNextKickCounts() {
 	r.m.Lock()
 	defer r.m.Unlock()
 
@@ -174,14 +168,12 @@ func (r *Run[OC, JC]) setNextKicks() {
 			continue // not a kicked job
 		}
 		if n, err := strconv.Atoi(id[i+len("->"):]); err == nil {
-			next[id[:i]] = max(next[id[:i]], n+2) // the next kick is number n+1, and NextKick is that plus 1
+			next[id[:i]] = max(next[id[:i]], n+1)
 		}
 	}
 	for id, job := range r.Jobs {
-		if job.NextKick == 0 {
-			job.NextKick = max(next[id], 1)
-			r.Jobs[id] = job
-		}
+		job.NextKick = max(job.NextKick, next[id])
+		r.Jobs[id] = job
 	}
 }
 

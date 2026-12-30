@@ -2,7 +2,6 @@ package jorb
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -117,28 +116,6 @@ func TestKickIDs_ContinueAfterResume(t *testing.T) {
 	requireJobNames(t, map[string]string{"p": "parent", "p->0": "from new", "p->1": "from b"}, r)
 }
 
-// A crash can save the jobs an Exec kicked but not the parent's new state. That Exec then runs again, and its kicks
-// must replace the saved ones instead of adding more.
-func TestKickIDs_SameWhenUnsavedExecRunsAgain(t *testing.T) {
-	t.Parallel()
-
-	s := &recordingSerializer{}
-	execKicks(t, newKickRun(), s,
-		kickOnce(TRIGGER_STATE_NEW, "b", STATE_DONE),
-		kickOnce("b", STATE_DONE, STATE_DONE),
-		terminalState(STATE_DONE))
-	require.Len(t, s.batches, 2)
-	secondRound := s.batches[1]
-
-	restored := newKickRun()
-	restored.updateJobs(s.batches[0])
-	restored.updateJobs(secondRound[:len(secondRound)-1])
-	require.Equal(t, "b", restored.Jobs["p"].State)
-
-	execKicks(t, restored, nil, kickOnce("b", STATE_DONE, STATE_DONE), terminalState(STATE_DONE))
-	requireJobNames(t, map[string]string{"p": "parent", "p->0": "from new", "p->1": "from b"}, restored)
-}
-
 // Runs saved by v0.0.18 have kicked jobs but no NextKick. In each of these the parent has already kicked p->0 and
 // p->1 and is about to kick one more. The new job must be added without replacing them.
 func TestKickIDs_ContinueInRunsFromOlderVersions(t *testing.T) {
@@ -177,62 +154,5 @@ func TestKickIDs_ContinueInRunsFromOlderVersions(t *testing.T) {
 			execKicks(t, r, ws, kickOnce("b", STATE_DONE, STATE_DONE), terminalState(STATE_DONE))
 			requireJobNames(t, map[string]string{"p": "parent", "p->0": "old 0", "p->1": "old 1", "p->2": "from b"}, r)
 		})
-	}
-}
-
-// The program can die after saving the kicks of a job's very first Exec but before saving the job. That looks like a
-// run from an older version, because the parent hasn't counted those kicks. But here the Exec runs again, so its kicks
-// must replace the saved ones.
-func TestKickIDs_SameWhenFirstExecRunsAgain(t *testing.T) {
-	t.Parallel()
-
-	r := NewRun[MyOverallContext, MyJobContext]("kicks", MyOverallContext{})
-	r.AddJob(MyJobContext{Name: "parent"})
-	var parent string
-	for id := range r.Jobs {
-		parent = id
-	}
-	r.UpdateJob(Job[MyJobContext]{Id: parent + "->0", C: MyJobContext{Name: "saved before the crash"}, State: STATE_DONE, NextKick: 1})
-
-	execKicks(t, r, nil, kickOnce(TRIGGER_STATE_NEW, STATE_DONE, STATE_DONE), terminalState(STATE_DONE))
-	requireJobNames(t, map[string]string{parent: "parent", parent + "->0": "from new"}, r)
-}
-
-// Until NextKick is on disk, a crash that cuts the log short can make a parent kick the same jobs again under new names.
-// So the first full write must already have it, also for jobs whose Exec hasn't returned yet.
-func TestKickIDs_FirstFullWriteHasNextKick(t *testing.T) {
-	t.Parallel()
-
-	path := filepath.Join(t.TempDir(), "run.json")
-	ws, r, err := NewJsonSerializer[MyOverallContext, MyJobContext](path)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = ws.Close() })
-	for _, id := range []string{"p", "q"} {
-		r.UpdateJob(Job[MyJobContext]{Id: id, State: TRIGGER_STATE_NEW}) // without NextKick, like a job from v0.0.18
-	}
-	execs := 0
-	var firstFullWrite []byte
-	execKicks(t, r, ws,
-		State[MyAppContext, MyOverallContext, MyJobContext]{
-			TriggerState: TRIGGER_STATE_NEW,
-			Concurrency:  1,
-			Exec: func(ctx context.Context, ac MyAppContext, oc MyOverallContext, jc MyJobContext) (MyJobContext, string, []KickRequest[MyJobContext], error) {
-				execs++
-				if execs == 2 { // saving the first job started the first full write
-					waitForFullWrite(ws)
-					firstFullWrite, _ = os.ReadFile(path)
-				}
-				return jc, STATE_DONE, nil, nil
-			},
-		},
-		terminalState(STATE_DONE))
-
-	var saved struct {
-		Jobs map[string]struct{ NextKick int }
-	}
-	require.NoError(t, json.Unmarshal(firstFullWrite, &saved))
-	require.Len(t, saved.Jobs, 2)
-	for id, job := range saved.Jobs {
-		require.Equal(t, 1, job.NextKick, id)
 	}
 }

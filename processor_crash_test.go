@@ -91,7 +91,16 @@ func TestProcessor_ResumesFromAnyMoment(t *testing.T) {
 	saved := map[string]string{} // the JSON of every job as it was last saved
 	for i := 0; i < parents; i++ {
 		id := fmt.Sprint("job", i)
-		run.UpdateJob(Job[crashJC]{Id: id, State: "work", C: crashJC{Name: id, Execs: map[string]int{}, Kicks: kicks}, StateErrors: map[string][]string{}, NextKick: 1})
+		run.UpdateJob(Job[crashJC]{
+			Id:    id,
+			State: "work",
+			C: crashJC{
+				Name:  id,
+				Execs: map[string]int{},
+				Kicks: kicks,
+			},
+			StateErrors: map[string][]string{},
+		})
 		saved[id] = encode(run.Jobs[id])
 	}
 

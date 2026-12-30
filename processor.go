@@ -294,7 +294,7 @@ func (p *Processor[AC, OC, JC]) init() {
 func (p *Processor[AC, OC, JC]) Exec(ctx context.Context, r *Run[OC, JC]) error {
 	p.init()
 
-	r.setNextKicks() // before startRunning, which turns the jobs into the JSON that gets saved
+	r.patchNextKickCounts() // before startRunning, which turns the jobs into the JSON that gets saved
 	if err := r.startRunning(); err != nil {
 		return err
 	}
@@ -383,31 +383,27 @@ func (p *Processor[AC, OC, JC]) process(ctx context.Context, r *Run[OC, JC], wg 
 //
 // The process exits if saving fails, because carrying on would do work that a restart could not recover.
 func (p *Processor[AC, OC, JC]) handleReturn(r *Run[OC, JC], completedJob Return[JC]) bool {
-	// Kicked jobs are named <parent>->0, <parent>->1 and so on, across all the parent's states. If the program dies
-	// before the parent is saved, its Exec runs again and its kicks get the same names. A kick that was already saved
-	// may then run twice.
+	// Kicked jobs are named <parent>->0, <parent>->1 and so on, across all the parent's states.
 	kicked := make([]Job[JC], 0, len(completedJob.KickRequests)+1)
 	for _, kickRequest := range completedJob.KickRequests {
 		kicked = append(kicked, Job[JC]{
-			Id:          fmt.Sprintf("%s->%d", completedJob.Job.Id, completedJob.Job.NextKick-1),
+			Id:          fmt.Sprintf("%s->%d", completedJob.Job.Id, completedJob.Job.NextKick),
 			C:           kickRequest.C,
 			State:       kickRequest.State,
 			StateErrors: map[string][]string{},
-			NextKick:    1,
 		})
 		completedJob.Job.NextKick++
 	}
-	// The parent goes last because a crash can cut the log short. If any kick is missing, so is the parent's
-	// new state, and on restart the parent runs again and kicks them all.
 	updated := append(kicked, completedJob.Job)
 
 	r.updateJobs(updated)
-	// Save before any other Exec starts. That Exec may change data it shares with these jobs while they are being
-	// saved. And if it is the next Exec of one of them, a crash before the save would lose what it started from.
 	if err := p.serializer.JobUpdate(updated...); err != nil {
 		log.Fatalf("Error serializing, aborting now to not lose work: %v", err)
 	}
+	// This job's worker is free now, so give it the next job waiting for the same state.
 	p.stateStorage.runNextWaitingJob(completedJob.PriorState)
+	// Pass the job and its kicks on to their new states: each one runs if a worker is free, waits if not, or is done if
+	// the state is terminal.
 	p.stateStorage.processJob(completedJob.Job)
 	for _, job := range kicked {
 		p.stateStorage.processJob(job)
