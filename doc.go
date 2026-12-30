@@ -1,6 +1,6 @@
 /*
 Package jorb runs large batches of jobs on one machine. Each job moves through
-steps that you define, with a concurrency limit, rate limit and timeout per step.
+states that you define, each with its own concurrency limit, rate limit and timeout.
 Progress is saved to disk, so you can stop a run and resume it.
 
 Use it for work like thousands of rate-limited API calls, crawls, or changes

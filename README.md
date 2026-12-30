@@ -2,7 +2,7 @@
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/gaffo/jorb.svg)](https://pkg.go.dev/github.com/gaffo/jorb)
 
-jorb is a Go library for running large batches of jobs through a series of steps on a single machine. Each step gets its own concurrency limit, rate limit and timeout. Every job's progress is saved to disk, so you can Ctrl-C a run and start it again where it left off. There is no queue, broker, database, or cluster to run.
+jorb is a Go library for running large batches of jobs through a series of states on a single machine. Each state gets its own concurrency limit, rate limit and timeout. Every job's progress is saved to disk, so you can Ctrl-C a run and start it again where it left off. There is no queue, broker, database, or cluster to run.
 
 ```sh
 go get github.com/gaffo/jorb
@@ -14,7 +14,7 @@ Use it for a big batch of work that fits on one machine, for example:
 
 - **Thousands of LLM or other API calls** that have to stay under a rate limit.
 - **Crawls and API syncs** where one listing call starts a job per page or item.
-- **Code changes across many repos:** check out, edit, build, commit, open a review, then watch its status, with different limits on each step.
+- **Code changes across many repos:** check out, edit, build, commit, open a review, then watch its status, with different limits on each state.
 
 Use something else when:
 
@@ -34,15 +34,15 @@ Jorb is that system for golang.
 I use it when I have complex batch jobs that need:
 - To not run in a massively complex distributed computing system
 - Easy to debug and expand while in flight (who doesn't code in the debugger)
-- Rate limiting per step (including adaptive AIMD rate limiting)
-- Concurrency controls per step
+- Rate limiting per state (including adaptive AIMD rate limiting)
+- Concurrency controls per state
 - Fancy Status bars (I found that https://github.com/vbauerster/mpb makes a good status listener, not provided currently)
 - Error recovery
 - State checkpointing
 - Very easy to stop and restart at whim
 
 For instance I'm currently using it to power large sets of code changes, where I need to check out packages, make changes, commit, trial build on a fleet, monitor status,
-fork state depending on build success or failure, cut a CR (code review), send it via email/slack/etc, check status. Many of these steps have rate limits with services or sane rate limits with the
+fork state depending on build success or failure, cut a CR (code review), send it via email/slack/etc, check status. Many of these have rate limits with services or sane rate limits with the
 OS.
 
 # What a program looks like
@@ -93,23 +93,23 @@ You can also load up a run and spit out reports once it's been fully processed (
 A Job is one piece of work in the run. It has:
 
 * **An ID**, which jorb makes up.
-* **A state**, which is the name of the step it is at.
+* **A state**, which says what to do with it next, or that it is finished.
 * **A history** of what went wrong: every error, listed under the state it happened in (`StateErrors`), and when the job was last updated.
 * **Your data**, which is the JC described [below](#jc-job-context).
 
 Before you execute the run, add jobs with `run.AddJob`. It puts them in `jorb.TRIGGER_STATE_NEW`, which is the starting state. There's no reason to use a different name for it, this isn't a place to get creative.
 
 ## State
-A State describes one step: which jobs it is for and how to run them. It has:
+A State describes one state that jobs can be in, and how to run the jobs in it. It has:
 
-* **TriggerState:** the name of the state. Jobs with this state are run by this step. Names are only used for saving and for status reports, so any name will do, but make them constants. A name that isn't in your list of states crashes jorb with a nil pointer panic that doesn't name it.
+* **TriggerState:** the name of the state. Names are only used for saving and for status reports, so any name will do, but make them constants. A name that isn't in your list of states crashes jorb with a nil pointer panic that doesn't name it.
 * **Exec:** the function that does the work (more in a sec).
 * **Terminal:** jobs in a terminal state are not run any more. The run is complete when all jobs are in terminal states.
-* **Concurrency:** how many jobs can be in this step at the same time. This is nice if the step takes a while, esp on network calls.
-* **RateLimit:** an optional limit on how often the step starts, shared by all its jobs. See [Rate limits](#rate-limits).
+* **Concurrency:** how many jobs in this state can run at the same time. This is nice if they take a while, esp on network calls.
+* **RateLimit:** an optional limit on how often Exec is called, shared by all jobs in the state. See [Rate limits](#rate-limits).
 * **Timeout:** an optional limit on how long one Exec may take. See [Timeouts](#timeouts).
 
-Typically you want to be pretty granular with your steps. For instance in a recent workflow I have separate states for:
+Typically you want to be pretty granular with your states. For instance in a recent workflow I have separate states for:
 * File modification
 * Git Add
 * Git Commit
@@ -119,7 +119,7 @@ Typically you want to be pretty granular with your steps. For instance in a rece
 
 This really helps with debugging and "redriving", which is sending all the jobs in one state back to another to run them again.
 
-Each step should do something meaningful, and running it twice for the same job should give the same result. It can keep data in the job itself or in files on disk.
+Each state should do something meaningful, and running it twice for the same job should give the same result. It can keep data in the job itself or in files on disk.
 
 ### Exec
 This is the meat of the work:
@@ -128,12 +128,12 @@ This is the meat of the work:
 func(ctx context.Context, ac AC, oc OC, jc JC) (JC, string, []jorb.KickRequest[JC], error)
 ```
 
-`ctx` is canceled when the run is stopped or the step times out. AC, OC and JC are [your own types](#your-program-defines-three-types). It returns:
+`ctx` is canceled when the run is stopped or the [timeout](#timeouts) is up. AC, OC and JC are [your own types](#your-program-defines-three-types). It returns:
 
-* **JC:** the job's data, with the changes this step made.
+* **JC:** the job's data, with the changes this Exec made.
 * **The next state.** It's totally fine to go to the same state or to an earlier one.
 * **Kicks:** optional new jobs to start. See [Kicks](#kicks).
-* **An error,** which is recorded on the job. The error doesn't decide where the job goes, the state you return does. See [Errors](#errors).
+* **An error,** which is recorded on the job. The error doesn't decide where the job goes, the state you return does, unless it [timed out](#timeouts) or the run was [stopped](#stopping). See [Errors](#errors).
 
 # Your program defines three types
 
@@ -150,7 +150,7 @@ Prefer to keep data in each job, because that keeps concurrency simple. OC is a 
 ## JC: Job Context
 This is the data of one job. Go wide table format here, using a union of all of the fields that all of this workflow's states will need.
 
-You change your copy in Exec and return it. It is saved as JSON after each step, so use exported fields with plain data.
+You change your copy in Exec and return it. It is saved as JSON after each Exec, so use exported fields with plain data.
 
 # Running and re-running
 
@@ -173,15 +173,20 @@ If you need to reset a field in your own data, do it the same way: "set `Answer`
 
 Stop the program before you edit the file. After a crash, a `kill -9` or a second Ctrl-C, some updates can still be in a log next to it, and the next start would apply those on top of your edit. Both examples have a `--recover` flag for this: it loads the run, calls `Close()` to write it all to the state file, and exits.
 
-## Holding jobs at a step
+## Holding jobs in a state
 You can set `Terminal: true` on a state that is fully filled out, with its Exec and everything. Its jobs then wait there instead of running. Set it back to `false` on a later run and they continue.
 
 This is good while developing and debugging, or to stop certain actions. I turn it on in off hours so I don't send actual CRs, just all the pre-validation. A `flag.Bool` works great for this.
 
 ## Stopping
-`jorb.ContextWithSignals` gives you a context that is canceled by the first Ctrl-C or SIGTERM. `Exec` then waits for the steps that are running and returns the context's error. Call `Close()` after that, never while `Exec` is still running. A second Ctrl-C quits at once, without `Close()`.
+`jorb.ContextWithSignals` gives you a context that is canceled by the first Ctrl-C or SIGTERM. The processor's `Exec` then starts no more jobs, waits for the ones that are running, and returns the context's error. Call `Close()` after that, never while it is still running. A second Ctrl-C quits at once, without saving the jobs that are running.
 
-Steps that were running when you stopped are not saved, and one that just finished may not be either, so they run again when you resume. Jobs that were waiting for a rate limit also start when you stop, all at once, with `ctx` already canceled. Pass `ctx` to your calls so they all end quickly.
+What your state's Exec returns after a stop decides what happens to its job:
+
+* **No error:** the work is done, so the job is saved in the state you returned.
+* **An error:** what you returned is dropped, even the error. The job keeps its state and runs again when you resume.
+
+Pass `ctx` to your calls so they end quickly. An Exec that stops early must return an error, or jorb thinks the work is done.
 
 # Limits
 
@@ -201,7 +206,7 @@ When the API turns you away, return a `RateLimitError` and the same state to try
 return jc, jorb.TRIGGER_STATE_NEW, nil, &jorb.RateLimitError{Err: err}
 ```
 
-AIMD stands for Additive Increase, Multiplicative Decrease. Each `RateLimitError` halves the rate, at most once per 500ms, and successful calls raise it by at most 1 per second every second. The rate stays within the bounds, but a burst can go over it in the first second. You can tune this with [`NewAIMDRateLimiterWithConfig`](ratelimit.go). With a fixed limit, a `RateLimitError` is only recorded on the job.
+AIMD stands for Additive Increase, Multiplicative Decrease. Each `RateLimitError` halves the rate, at most once per 500ms, and successful calls raise it by 1 per second, normally at most once a second. The rate stays within the bounds, but a burst at the start or after a quiet moment can briefly go over it. You can tune this with [`NewAIMDRateLimiterWithConfig`](ratelimit.go). With a fixed limit, a `RateLimitError` is only recorded on the job.
 
 ## Timeouts
 It's a good idea to give each state its own timeout, because a git add should take a lot less time than a build.
@@ -210,9 +215,9 @@ It's a good idea to give each state its own timeout, because a git add should ta
 Timeout: &jorb.Timeout{Duration: time.Minute, FailState: "run-prompt-timeout"},
 ```
 
-Jobs that take too long go to `FailState`, whatever state you return. `StateErrors` records `timed out after 1m0s`. Waiting for the rate limit doesn't count, and each try gets the full time.
+When the time is up, `ctx` is canceled. If you return its error, the job goes to `FailState`, whatever state you return, and `StateErrors` records `timed out after 1m0s`. An Exec that ignores `ctx` is not interrupted.
 
-The timeout works through `ctx`: pass it to your calls and return their error. An Exec that ignores `ctx` is not interrupted.
+Waiting for the rate limit doesn't count, and each try gets the full time. On a terminal state a timeout does nothing.
 
 # Kicks
 Kicks are how you fork a workflow. For instance if you get data from a table and want to fire a lot of S3 fetches, return a `KickRequest` for each, with its JC and starting state. It's fine to send the job that kicked everything else to a terminal state and let the new jobs do the rest, or to re-use it as the first of many.
@@ -228,26 +233,26 @@ A kick creates new jobs with ids like these, where `9a22538a` is the job that ki
 # Results
 Put results in the JC, and write your output from `run.Jobs` after `Exec` returns, as [`llm_batch`](examples/llm_batch/main.go) does.
 
-# Steps that change something outside
-For steps that send or create something, like an email or a CR, first check `ctx.Err()` and return the same state if the run was [stopped](#stopping). Then do that one thing and return right away, so that it is recorded in the log quickly. If the computer crashes or you stop the run right in between, the step runs again when you resume. For a crash that's very unlikely, but possible.
+# States that change something outside
+If a state sends or creates something, like an email or a CR, do only that one thing in it and return right away, so that it is recorded in the log quickly. If it worked, return no error, even if the run was just [stopped](#stopping), or it is sent again when you resume. The same happens if the program crashes or is killed right in between. Unlikely, but possible.
 
 # StatusListener
-A status listener gets the number of jobs waiting, executing and completed in each state. `Completed` is only counted for terminal states. It is called when jobs move to another state, not when they retry the same one, and one call can cover several moves. I hook this up to a hash of progress bars per state. Implement `StatusUpdate` to make your own, or use `NilStatusListener`.
+A status listener gets the number of jobs waiting, executing and completed in each state. `Completed` is only counted for terminal states. It is called when jobs move to another state or kick new ones, not when they retry the same state, and one call can cover several moves. I hook this up to a hash of progress bars per state. Implement `StatusUpdate` to make your own, or use `NilStatusListener`.
 
 # Logging
 jorb logs with slog, and it's VERY spammy at Info level. `slog.SetLogLoggerLevel(slog.LevelWarn)` hides that, unless you replaced slog's default logger.
 
 # Persistence (JsonSerializer)
-Each time a job finishes a step, the update is added to a log next to the state file. The whole state file is rewritten in the background while jobs run, one write after another, so your jobs don't wait for it. `Close()` writes it one last time.
+Each time an Exec finishes, the job is added to a log next to the state file. The whole state file is rewritten in the background while jobs run, one write after another, so your jobs don't wait for it. `Close()` writes it one last time.
 
 If saving fails, say because the disk is full, the program stops, because carrying on would lose work. The logs stay on disk, and the next start picks them up if there is a state file.
 
 What you can lose:
 
-* **App crash or `kill -9`:** nothing that was saved, once the state file exists. It is first written when the first job finishes a step. If you crash before that, the next start is an empty run and you add your jobs again.
+* **App crash or `kill -9`:** nothing that was saved, once the state file exists. It is first written when the first Exec finishes. If you crash before that, the next start is an empty run and you add your jobs again.
 * **Power cut or OS crash:** possibly the updates since the state file was last rewritten.
 
-If a crash cuts off the last line of a log, `NewJsonSerializer` returns an error with the file and line number. That update was never fully saved, so delete the line and start again.
+If a crash or a full disk cuts off the last line of a log, `NewJsonSerializer` returns an error with the file and line number. That update was never fully saved, so delete the line and start again.
 
 If you don't need to resume, use `NilSerializer`, which saves nothing.
 

@@ -24,7 +24,7 @@ type job struct {
 	Message string
 }
 
-// A two-step workflow: every job is greeted, then lands in a terminal state.
+// A workflow with two states: every job is greeted, then lands in a terminal state.
 // NilSerializer keeps the run in memory; use NewJsonSerializer to resume after a restart.
 func ExampleProcessor() {
 	states := []jorb.State[app, overall, job]{

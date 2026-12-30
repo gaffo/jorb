@@ -50,11 +50,11 @@ func main() {
 			TriggerState: jorb.TRIGGER_STATE_NEW,
 			// The function that does the work for one job.
 			Exec: processJob,
-			// How many jobs can be in this step at the same time.
+			// How many jobs in this state can run at the same time.
 			Concurrency: 5,
 			// How many calls per second all those jobs make together. It starts at 10. Each RateLimitError
-			// halves it, at most once per 500ms, and successful calls raise it by at most 1 each second. It
-			// stays between 1 and 50.
+			// halves it, at most once per 500ms, and successful calls raise it by 1, normally at most once a
+			// second. It stays between 1 and 50.
 			RateLimit: jorb.NewAIMDRateLimiter(10, 1, 50),
 		},
 		// A terminal state is where a job stops. It needs no Exec, because its jobs are not run any more, and

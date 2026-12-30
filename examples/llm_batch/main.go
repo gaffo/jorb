@@ -45,7 +45,7 @@ const (
 )
 
 // Every job starts in jorb.TRIGGER_STATE_NEW and ends in one of these. The ones for errors are named after
-// the step and what went wrong in it.
+// the work the job was doing and what went wrong in it.
 const (
 	stateDone                  = "done"
 	stateRunPromptTimeout      = "run-prompt-timeout"
@@ -69,7 +69,7 @@ type Overall struct {
 	SystemPrompt string
 }
 
-// Job holds one prompt and its answer. It is saved after every step.
+// Job holds one prompt and its answer. It is saved each time its Exec finishes.
 type Job struct {
 	ID     int
 	Prompt string
@@ -95,7 +95,7 @@ func main() {
 			// The function that does the work. It is called once per job, and again each time it sends the
 			// job back to this state.
 			Exec: runPrompt,
-			// How many jobs can be in this step at the same time.
+			// How many jobs in this state can run at the same time.
 			Concurrency: 32,
 			// How many calls per second all those jobs make together. This limiter starts at 20 and finds
 			// the API's real limit from there, but stays between 1 and 200.

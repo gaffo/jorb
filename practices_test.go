@@ -16,7 +16,7 @@ type (
 	state    = jorb.State[app, overall, job]
 )
 
-const stateUnknownError = "step-unknown-error"
+const stateUnknownError = "work-unknown-error"
 
 func moveTo(next string) execFunc {
 	return func(_ context.Context, _ app, _ overall, jc job) (job, string, []jorb.KickRequest[job], error) {
@@ -62,7 +62,7 @@ func TestJobRunsAgainAfterEditingStateFile(t *testing.T) {
 
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
-	edited := bytes.ReplaceAll(data, []byte(`"State":"step-unknown-error"`), []byte(`"State":"new"`))
+	edited := bytes.ReplaceAll(data, []byte(`"State":"work-unknown-error"`), []byte(`"State":"new"`))
 	require.NoError(t, os.WriteFile(path, edited, 0o600))
 	require.Equal(t, stateDone, onlyJob(t, runFile(t, path, states(stateDone))).State)
 }

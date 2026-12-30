@@ -122,8 +122,8 @@ func (r *Run[OC, JC]) updateJobs(jobs []Job[JC]) {
 	}
 }
 
-// addJobWithState adds a job in the given state. It lets tests try a single step without running the ones
-// before it.
+// addJobWithState adds a job in the given state. It panics while the run is executing. Tests use it to start a job
+// in a later state.
 func (r *Run[OC, JC]) addJobWithState(jc JC, state string) {
 	r.m.Lock()
 	defer r.m.Unlock()
@@ -152,11 +152,8 @@ func (r *Run[OC, JC]) addJobWithState(jc JC, state string) {
 	r.Jobs[id] = j.UpdateLastEvent()
 }
 
-// AddJob adds a job to the run, with a new ID and jc as its job context. The job starts in
-// [TRIGGER_STATE_NEW].
-//
-// Add all jobs before calling [Processor.Exec]. AddJob panics while the run is executing. To start a job from
-// inside a state's Exec, or in another state, return a [KickRequest].
+// AddJob adds a job in [TRIGGER_STATE_NEW]. Call it before [Processor.Exec]; it panics while the run is executing.
+// To add jobs from inside a state's Exec, return a [KickRequest].
 func (r *Run[OC, JC]) AddJob(jc JC) {
 	r.addJobWithState(jc, TRIGGER_STATE_NEW)
 }
