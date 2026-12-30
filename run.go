@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -136,7 +138,7 @@ func (r *Run[OC, JC]) AddJobWithState(jc JC, state string) {
 		}
 		id = generateJobID()
 	}
-	
+
 	j := Job[JC]{
 		Id:          id,
 		C:           jc,
@@ -151,6 +153,28 @@ func (r *Run[OC, JC]) AddJobWithState(jc JC, state string) {
 // AddJob adds a job in [TRIGGER_STATE_NEW]. Like [Run.AddJobWithState], it panics while the run is executing.
 func (r *Run[OC, JC]) AddJob(jc JC) {
 	r.AddJobWithState(jc, TRIGGER_STATE_NEW)
+}
+
+// patchNextKickCounts makes sure that each job's NextKick is higher than the numbers of the jobs it already kicked, so
+// that new kicks don't replace them. Jobs saved by v0.0.18 have no NextKick.
+func (r *Run[OC, JC]) patchNextKickCounts() {
+	r.m.Lock()
+	defer r.m.Unlock()
+
+	next := map[string]int{} // by parent ID
+	for id := range r.Jobs {
+		i := strings.LastIndex(id, "->")
+		if i < 0 {
+			continue // not a kicked job
+		}
+		if n, err := strconv.Atoi(id[i+len("->"):]); err == nil {
+			next[id[:i]] = max(next[id[:i]], n+1)
+		}
+	}
+	for id, job := range r.Jobs {
+		job.NextKick = max(job.NextKick, next[id])
+		r.Jobs[id] = job
+	}
 }
 
 func (r *Run[OC, JC]) Equal(r2 *Run[OC, JC]) bool {

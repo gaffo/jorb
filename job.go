@@ -24,6 +24,7 @@ type Job[JC any] struct {
 	State       string              // State represents the current processing state of the job
 	StateErrors map[string][]string // StateErrors is a map of errors that occurred in the current state
 	LastUpdate  *time.Time          // The last time this job was fetched
+	NextKick    int                 `json:",omitempty"` // The number of the next subtask. Stored for consistent numbering
 }
 
 // UpdateLastEvent updates the LastUpdate field of the Job struct to the current time.
