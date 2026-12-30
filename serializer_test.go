@@ -26,7 +26,6 @@ func TestJsonSerializer_CheckpointRoundTrip(t *testing.T) {
 	for _, j := range run.Jobs {
 		diskRun.UpdateJob(j)
 	}
-	require.NoError(t, ws.CheckpointSync())
 	require.NoError(t, ws.Close())
 
 	ws2, restored, err := NewJsonSerializer[MyOverallContext, MyJobContext](cp)
@@ -63,7 +62,7 @@ func TestJsonSerializer_CheckpointWithJobErrors(t *testing.T) {
 	defer ws.Close()
 
 	run.UpdateJob(want.Jobs[jobID])
-	require.NoError(t, ws.CheckpointSync())
+	require.NoError(t, fullWrite(ws))
 
 	actualRun, err := ws.Deserialize()
 	require.NoError(t, err)

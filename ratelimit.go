@@ -17,12 +17,11 @@ var _ RateLimiter = (*AIMDRateLimiter)(nil)
 const (
 	defaultIncreaseInterval = time.Second
 	defaultBackoffDebounce  = 500 * time.Millisecond
-	minRate                 = 1e-9
+	minRate                 = 1e-9 // lowest rate allowed, because with a rate of 0 Wait fails once the burst is used up
 )
 
-// Clock supplies the current time for AIMD debouncing and additive windows.
-// Use nil in [AIMDRateLimiterConfig] for wall-clock time. In tests, use a fake
-// implementation and advance it so behavior is deterministic without sleeps.
+// Clock tells an [AIMDRateLimiter] the time when it decides whether to change its rate. Tests can use a fake one to
+// move time forward without sleeping. It has no effect on Wait, which always uses the real time.
 type Clock interface {
 	Now() time.Time
 }
@@ -40,14 +39,18 @@ func clockOrDefault(c Clock) Clock {
 	return c
 }
 
-// BackoffRateLimiter is an optional interface that rate limiters can implement
-// to support dynamic rate adjustment based on downstream feedback.
+// BackoffRateLimiter can be implemented by a state's RateLimit to change its speed depending on how the calls go,
+// like [AIMDRateLimiter]. Workers call these methods at the same time, so they must be safe for that.
 type BackoffRateLimiter interface {
+	// Backoff is called when Exec returned a [RateLimitError], but not if the call timed out. If the run was
+	// canceled, it isn't always called.
 	Backoff()
+	// OnSuccess is called when Exec returned no error.
 	OnSuccess()
 }
 
-// RateLimitError signals that a rate limit was hit and backoff should occur.
+// RateLimitError tells jorb that a call hit a rate limit. Return it from Exec, with the same state to try again.
+// If the state's RateLimit is a [BackoffRateLimiter], it slows down.
 type RateLimitError struct {
 	Err error
 }
@@ -66,40 +69,39 @@ func IsRateLimitError(err error) bool {
 	return errors.As(err, &rle)
 }
 
-// AIMDRateLimiterConfig configures [NewAIMDRateLimiterWithConfig].
-//
-// Increase: at most one additive +1 per IncreaseInterval measured from the last applied
-// increase (zero means default one second). Use a [Clock] to control this in tests.
-//
-// Backoff: zero BackoffDebounce selects 500ms coalescing of multiplicative steps.
-// Set DisableBackoffMerge so each Backoff() applies a full ×0.5.
+// AIMDRateLimiterConfig holds the settings for [NewAIMDRateLimiterWithConfig].
 type AIMDRateLimiterConfig struct {
+	// Initial is the rate to start at, and Min and Max are the limits it stays between, all in calls per second.
 	Initial float64
 	Min     float64
 	Max     float64
 
-	// IncreaseInterval is the minimum time between additive +1 steps (default 1s if zero).
+	// IncreaseInterval is the shortest time between two increases of 1 call per second, unless a Backoff
+	// came in between. 0 means 1 second.
 	IncreaseInterval time.Duration
 
-	// BackoffDebounce merges Backoff calls within this duration (default 500ms if zero).
+	// BackoffDebounce is how long further Backoff calls are ignored after one that counted, so that several
+	// jobs hitting the same limit together halve the rate only once. 0 means 500ms.
 	BackoffDebounce time.Duration
-	// DisableBackoffMerge, if true, applies every Backoff() fully (no merge).
+	// DisableBackoffMerge makes every Backoff call halve the rate. BackoffDebounce is then not used.
 	DisableBackoffMerge bool
 
-	// Clock is used for debouncing and increase timing; nil uses wall clock.
+	// Clock is only needed in tests. Nil uses the real time.
 	Clock Clock
 
-	// Logger receives Debug logs for rate transitions; nil disables logging.
+	// Logger gets a debug line for every rate change. Nil turns that off.
 	Logger *slog.Logger
 }
 
-// AIMDRateLimiter implements adaptive rate limiting using AIMD (additive increase, multiplicative decrease).
-// The underlying golang.org/x/time/rate limiter is not exposed: use [AIMDRateLimiter.Wait] and the AIMD
-// methods so min/max invariants stay consistent.
+// AIMDRateLimiter is a rate limiter that finds the right speed by itself. While calls succeed it adds 1 call per
+// second at a time, and when a call hits the API's limit it halves the rate. This is known as AIMD: additive
+// increase, multiplicative decrease.
+//
+// Set it as a state's RateLimit and return a [RateLimitError] from Exec when a call hits the limit.
 type AIMDRateLimiter struct {
-	lim   *rate.Limiter
+	lim   *rate.Limiter // does the actual waiting, at the current rate
 	clock Clock
-	mu    sync.Mutex
+	mu    sync.Mutex // guards current, lastBackoff and lastIncrease
 
 	current float64
 	min     float64
@@ -116,8 +118,9 @@ type AIMDRateLimiter struct {
 	log *slog.Logger
 }
 
-// NewAIMDRateLimiter creates an AIMD limiter with defaults: 1s between additive steps and 500ms
-// backoff coalescing. Initial, min, and max are normalized (see [normalizeAIMDRates]).
+// NewAIMDRateLimiter creates a limiter that starts at initial calls per second and stays between min and max. It
+// normally speeds up at most once per second and slows down at most once per 500ms. If min is above max they are
+// swapped, and an initial rate outside them is moved to the nearest one.
 func NewAIMDRateLimiter(initial, min, max float64) *AIMDRateLimiter {
 	return NewAIMDRateLimiterWithConfig(AIMDRateLimiterConfig{
 		Initial: initial,
@@ -126,7 +129,7 @@ func NewAIMDRateLimiter(initial, min, max float64) *AIMDRateLimiter {
 	})
 }
 
-// NewAIMDRateLimiterWithConfig is like [NewAIMDRateLimiter] with explicit tuning.
+// NewAIMDRateLimiterWithConfig is like [NewAIMDRateLimiter], but also lets you set the timing, clock and logger.
 func NewAIMDRateLimiterWithConfig(cfg AIMDRateLimiterConfig) *AIMDRateLimiter {
 	initial, minR, maxR := normalizeAIMDRates(cfg.Initial, cfg.Min, cfg.Max)
 
@@ -165,8 +168,9 @@ func (a *AIMDRateLimiter) Wait(ctx context.Context) error {
 	return a.lim.Wait(ctx)
 }
 
-// Backoff applies multiplicative decrease (×0.5, clamped to min), optionally coalesced within BackoffDebounce.
-// It resets additive scheduling so recovery after a drop is not delayed by an old window.
+// Backoff halves the rate, but not below the minimum. Calls that come within BackoffDebounce of the last one
+// that counted are ignored, unless DisableBackoffMerge is set. The first OnSuccess after it raises the rate at
+// once, without waiting for IncreaseInterval.
 func (a *AIMDRateLimiter) Backoff() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -188,7 +192,8 @@ func (a *AIMDRateLimiter) Backoff() {
 	a.logTransition("AIMD backoff", oldRate, a.current)
 }
 
-// OnSuccess applies at most one additive +1 per IncreaseInterval (capped at max).
+// OnSuccess raises the rate by 1 call per second, but not above the maximum. It then does nothing until
+// IncreaseInterval has passed or Backoff has lowered the rate.
 func (a *AIMDRateLimiter) OnSuccess() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -215,7 +220,7 @@ func (a *AIMDRateLimiter) OnSuccess() {
 	a.logTransition("AIMD success", oldRate, a.current)
 }
 
-// Current returns the configured rate in events per second.
+// Current returns the rate the limiter is using now, in calls per second.
 func (a *AIMDRateLimiter) Current() float64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -236,10 +241,11 @@ func (a *AIMDRateLimiter) Max() float64 {
 	return a.max
 }
 
+// applyLimiterSettingsLocked passes the current rate on to lim. The caller must hold mu, except while the limiter
+// is being created.
 func (a *AIMDRateLimiter) applyLimiterSettingsLocked() {
 	a.lim.SetLimit(rate.Limit(a.current))
-	// Burst tracks the limit (≈ one second of burst); fractional rates use Ceil so the bucket
-	// is not systematically undersized by truncation.
+	// The burst is how many calls can go out at once after a quiet period, here about one second's worth.
 	a.lim.SetBurst(burstForRate(a.current))
 }
 
@@ -250,6 +256,8 @@ func (a *AIMDRateLimiter) logTransition(msg string, oldR, newR float64) {
 	a.log.Debug(msg, "oldRate", oldR, "newRate", newR)
 }
 
+// normalizeAIMDRates corrects rates that can't work. It swaps min and max if they are the wrong way round, raises
+// both to at least minRate, and moves initial to the nearest one if it is outside them.
 func normalizeAIMDRates(initial, minV, maxV float64) (float64, float64, float64) {
 	if minV > maxV {
 		minV, maxV = maxV, minV
@@ -269,6 +277,7 @@ func normalizeAIMDRates(initial, minV, maxV float64) (float64, float64, float64)
 	return initial, minV, maxV
 }
 
+// burstForRate returns the rate rounded up, and at least 1, because with a burst of 0 every Wait fails.
 func burstForRate(r float64) int {
 	if r <= 0 {
 		return 1

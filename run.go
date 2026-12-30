@@ -2,9 +2,12 @@ package jorb
 
 import (
 	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"reflect"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -18,6 +21,11 @@ type Run[OC any, JC any] struct {
 	Overall OC                 // Overall overall state that is usful to all jobs, basically context for the overall batch
 	m       sync.Mutex         // Mutex used for indexing operations
 	running bool               // True while a Processor is executing this run; guarded by m
+
+	// encoded holds the JSON of every job, made while no Exec was running it. A full write uses this, because Exec may
+	// be changing the job itself, and reading it then could crash or save half a change. It is nil if the run didn't
+	// come from a [JsonSerializer]. Guarded by m.
+	encoded map[string]json.RawMessage
 }
 
 const addJobDuringRunMessage = "jorb: AddJob called while the run is executing; return a KickRequest from Exec instead"
@@ -28,10 +36,40 @@ func (r *Run[OC, JC]) setRunning(running bool) {
 	r.running = running
 }
 
+// startRunning marks the run as executing. Before that it turns every job into JSON, which is not safe any more once an
+// Exec is running.
+func (r *Run[OC, JC]) startRunning() error {
+	r.m.Lock()
+	defer r.m.Unlock()
+	if r.encoded != nil {
+		if err := r.encodeJobs(); err != nil {
+			return err
+		}
+	}
+	r.running = true
+	return nil
+}
+
+// encodeJobs turns every job into JSON as it is now. The caller must hold m, and no Exec may be running.
+func (r *Run[OC, JC]) encodeJobs() error {
+	encoded := make(map[string]json.RawMessage, len(r.Jobs))
+	for id, job := range r.Jobs {
+		data, err := encodeJob(job)
+		if err != nil {
+			return err
+		}
+		encoded[id] = data
+	}
+	r.encoded = encoded
+	return nil
+}
+
 // NewRun creates a new Run instance with the given name and overall context
 //
 // Use the overall context to store any state that all of the jobs will want access to instead of
 // storing it in the specific JobContexts
+//
+// To save the run with a [JsonSerializer], use the run that [NewJsonSerializer] returns instead.
 func NewRun[OC any, JC any](name string, oc OC) *Run[OC, JC] {
 	r := &Run[OC, JC]{
 		Name:    name,
@@ -43,8 +81,8 @@ func NewRun[OC any, JC any](name string, oc OC) *Run[OC, JC] {
 	return r
 }
 
-// generateJobID generates a short UUID-like identifier (8 chars hex).
-// Uses crypto/rand for randomness to avoid collisions.
+// generateJobID returns a random ID of 8 hex digits. In a large run two jobs can get the same one, so the caller
+// has to check that it is free.
 func generateJobID() string {
 	b := make([]byte, 4)
 	if _, err := rand.Read(b); err != nil {
@@ -54,23 +92,34 @@ func generateJobID() string {
 	return fmt.Sprintf("%08x", uint32(b[0])<<24|uint32(b[1])<<16|uint32(b[2])<<8|uint32(b[3]))
 }
 
+// Init sets LastUpdate to now on every job that has none. It is called when a run is created or loaded.
 func (r *Run[OC, JC]) Init() {
 	r.m.Lock()
 	defer r.m.Unlock()
 
-	for _, j := range r.Jobs {
-		// if it doesn't have a last event, give it one
+	for id, j := range r.Jobs {
 		if j.LastUpdate == nil {
-			j.UpdateLastEvent()
+			r.Jobs[id] = j.UpdateLastEvent()
 		}
 	}
 }
 
+// UpdateJob adds the job to the run, or replaces the one with the same ID, and sets its LastUpdate to now.
+// It only changes the run in memory; saving it is up to the caller.
 func (r *Run[OC, JC]) UpdateJob(j Job[JC]) {
+	r.updateJobs([]Job[JC]{j})
+}
+
+// updateJobs does the same as UpdateJob for several jobs at once, such as a job and its kicks. It also sets LastUpdate
+// in the given list, because the caller saves the jobs from there.
+func (r *Run[OC, JC]) updateJobs(jobs []Job[JC]) {
 	r.m.Lock()
 	defer r.m.Unlock()
 
-	r.Jobs[j.Id] = j.UpdateLastEvent()
+	for i, j := range jobs {
+		jobs[i] = j.UpdateLastEvent()
+		r.Jobs[j.Id] = jobs[i]
+	}
 }
 
 // addJobWithState adds a job in the given state. It lets tests try a single step without running the ones
@@ -91,7 +140,7 @@ func (r *Run[OC, JC]) addJobWithState(jc JC, state string) {
 		}
 		id = generateJobID()
 	}
-	
+
 	j := Job[JC]{
 		Id:          id,
 		C:           jc,
@@ -119,6 +168,28 @@ func (r *Run[OC, JC]) IsEmpty() bool {
 	defer r.m.Unlock()
 
 	return len(r.Jobs) == 0
+}
+
+// patchNextKickCounts makes sure that each job's NextKick is higher than the numbers of the jobs it already kicked, so
+// that new kicks don't replace them. Jobs saved by v0.0.18 have no NextKick.
+func (r *Run[OC, JC]) patchNextKickCounts() {
+	r.m.Lock()
+	defer r.m.Unlock()
+
+	next := map[string]int{} // by parent ID
+	for id := range r.Jobs {
+		i := strings.LastIndex(id, "->")
+		if i < 0 {
+			continue // not a kicked job
+		}
+		if n, err := strconv.Atoi(id[i+len("->"):]); err == nil {
+			next[id[:i]] = max(next[id[:i]], n+1)
+		}
+	}
+	for id, job := range r.Jobs {
+		job.NextKick = max(job.NextKick, next[id])
+		r.Jobs[id] = job
+	}
 }
 
 func (r *Run[OC, JC]) Equal(r2 *Run[OC, JC]) bool {

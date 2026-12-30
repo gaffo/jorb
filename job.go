@@ -2,8 +2,8 @@ package jorb
 
 import "time"
 
-// cloneStateErrorsMap returns a deep copy so workers can append errors without racing
-// concurrent JSON serialization of the Run that still holds the original job map.
+// cloneStateErrorsMap copies a job's StateErrors, so that a worker can add errors without changing the map that
+// the run still holds. A nil map gives an empty one.
 func cloneStateErrorsMap(m map[string][]string) map[string][]string {
 	if m == nil {
 		return map[string][]string{}
@@ -24,16 +24,16 @@ type Job[JC any] struct {
 	State       string              // State represents the current processing state of the job
 	StateErrors map[string][]string // StateErrors is a map of errors that occurred in the current state
 	LastUpdate  *time.Time          // The last time this job was fetched
+	NextKick    int                 `json:",omitempty"` // The number of the next subtask. Stored for consistent numbering
 }
 
-// UpdateLastEvent updates the LastUpdate field of the Job struct to the current time.
+// UpdateLastEvent returns a copy of the job with LastUpdate set to now. The job it is called on doesn't change.
 func (j Job[JC]) UpdateLastEvent() Job[JC] {
 	// Removes the monotonic clock portion of the timestamp which is only useful for measuring time
 	// https://pkg.go.dev/time#hdr-Monotonic_Clocks
 	// The monotonic clock information will not be marshalled, and thus cause tests which Marshal / Unmarshal job state
 	// and expect the results to be the same to fail.
 	t := time.Now().Truncate(time.Millisecond)
-	// Set the LastUpdate field to the current time
 	j.LastUpdate = &t
 	return j
 }

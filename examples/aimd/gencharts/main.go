@@ -1,5 +1,5 @@
-// Command gencharts writes PNG time-series charts for AIMD hidden-capacity scenarios
-// (same model as aimd_scenario_test.go). Run from repo: go run ./examples/aimd/gencharts
+// Command gencharts draws PNG charts of how the AIMD rate limiter finds the limit of an API that doesn't tell it.
+// It uses the same simulation as aimd_scenario_test.go. To run it: cd examples/aimd/gencharts && go run .
 package main
 
 import (
@@ -27,6 +27,8 @@ func (c *fakeClock) Now() time.Time { return c.t }
 
 func (c *fakeClock) Add(d time.Duration) { c.t = c.t.Add(d) }
 
+// simulate makes calls to a pretend API that rejects them while the limiter's rate is above trueTPS. It returns the
+// rate before each call. Only successful calls take time, 1ms each.
 func simulate(clk *fakeClock, lim *jorb.AIMDRateLimiter, trueTPS float64, steps int) []float64 {
 	series := make([]float64, 0, steps)
 	for i := 0; i < steps; i++ {
@@ -42,6 +44,8 @@ func simulate(clk *fakeClock, lim *jorb.AIMDRateLimiter, trueTPS float64, steps 
 	return series
 }
 
+// downsample keeps every n-th point so that long charts stay small. maxPoints is approximate: the result can have
+// almost twice as many.
 func downsample(xs, ys []float64, maxPoints int) ([]float64, []float64) {
 	if len(xs) <= maxPoints {
 		return xs, ys
@@ -165,7 +169,7 @@ func main() {
 	}
 	fmt.Println(path2)
 
-	// Scenario C: scaled (CI-friendly) — two charts
+	// Scenario C: the same two cases with smaller numbers
 	clk3 := newFakeClock()
 	h3 := jorb.NewAIMDRateLimiterWithConfig(jorb.AIMDRateLimiterConfig{
 		Initial: 20, Min: 1, Max: 500,
