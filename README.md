@@ -252,7 +252,7 @@ What you can lose:
 * **App crash or `kill -9`:** nothing that was saved, once the state file exists. It is first written when the first Exec finishes. If you crash before that, the next start is an empty run and you add your jobs again.
 * **Power cut or OS crash:** possibly the updates since the state file was last rewritten.
 
-If a crash or a full disk cuts off the last line of a log, `NewJsonSerializer` returns an error with the file and line number. That update was never fully saved, so delete the line and start again. If the lines just before it are jobs that it kicked, delete those too, or they are kicked twice.
+If a crash or a full disk cuts off the last line of a log, `NewJsonSerializer` returns an error with the file and line number. That update was never fully saved, so delete the line and start again. Kicks are saved just above the job that kicked them. So if the line is a job like `9a22538a`, or one of its kicks like `9a22538a->1`, also delete the `9a22538a->` lines right above it, or those jobs are kicked twice.
 
 If you don't need to resume, make the run with `jorb.NewRun` and use `NilSerializer`, which saves nothing.
 
