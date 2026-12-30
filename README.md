@@ -179,12 +179,12 @@ You can set `Terminal: true` on a state that is fully filled out, with its Exec 
 This is good while developing and debugging, or to stop certain actions. I turn it on in off hours so I don't send actual CRs, just all the pre-validation. A `flag.Bool` works great for this.
 
 ## Stopping
-`jorb.ContextWithSignals` gives you a context that is canceled by the first Ctrl-C or SIGTERM. The processor's `Exec` then starts no more jobs, waits for the ones that are running, and returns the context's error. Call `Close()` after that, never while it is still running. A second Ctrl-C quits at once, without saving the jobs that are running.
+`jorb.ContextWithSignals` gives you a context that is canceled by the first Ctrl-C or SIGTERM. The processor's `Exec` then starts no more jobs, waits for the ones that are running, and returns the context's error. Call `Close()` after that, never while it is still running. A second Ctrl-C quits at once. The jobs that were running at the first one can then run again, even if they have finished since, because they are only saved once all of them have ended.
 
 What your state's Exec returns after a stop decides what happens to its job:
 
 * **No error:** the work is done, so the job is saved in the state you returned.
-* **An error:** what you returned is dropped, even the error. The job keeps its state and runs again when you resume.
+* **An error:** what you returned is dropped, even the error. (A change you made inside a map, slice or pointer stays.) The job keeps its state and runs again when you resume.
 
 Pass `ctx` to your calls so they end quickly. An Exec that stops early must return an error, or jorb thinks the work is done.
 
@@ -234,16 +234,16 @@ A kick creates new jobs with ids like these, where `9a22538a` is the job that ki
 Put results in the JC, and write your output from `run.Jobs` after `Exec` returns, as [`llm_batch`](examples/llm_batch/main.go) does.
 
 # States that change something outside
-If a state sends or creates something, like an email or a CR, do only that one thing in it and return right away, so that it is recorded in the log quickly. If it worked, return no error, even if the run was just [stopped](#stopping), or it is sent again when you resume. The same happens if the program crashes or is killed right in between. Unlikely, but possible.
+If a state sends or creates something, like an email or a CR, do only that one thing in it and return right away, so that it is recorded in the log quickly. If it worked, return no error, even if the run was just [stopped](#stopping), or it is sent again when you resume. The same happens if the program crashes or is killed right in between. That's unlikely, except if you press Ctrl-C twice.
 
 # StatusListener
-A status listener gets the number of jobs waiting, executing and completed in each state. `Completed` is only counted for terminal states. It is called when jobs move to another state or kick new ones, not when they retry the same state, and one call can cover several moves. I hook this up to a hash of progress bars per state. Implement `StatusUpdate` to make your own, or use `NilStatusListener`.
+A status listener gets the number of jobs waiting, executing and completed in each state. `Completed` is only counted for terminal states. It is called at the start and when jobs move to another state or kick new ones, not when they retry the same state or after a stop. One call can cover several moves. I hook this up to a hash of progress bars per state. Implement `StatusUpdate` to make your own, or use `NilStatusListener`.
 
 # Logging
 jorb logs with slog, and it's VERY spammy at Info level. `slog.SetLogLoggerLevel(slog.LevelWarn)` hides that, unless you replaced slog's default logger.
 
 # Persistence (JsonSerializer)
-Each time an Exec finishes, the job is added to a log next to the state file. The whole state file is rewritten in the background while jobs run, one write after another, so your jobs don't wait for it. `Close()` writes it one last time.
+Each time an Exec finishes, the job is added to a log next to the state file (after a [stop](#stopping), once all running jobs have ended). The whole state file is rewritten in the background while jobs run, one write after another, so your jobs don't wait for it. `Close()` writes it one last time.
 
 If saving fails, say because the disk is full, the program stops, because carrying on would lose work. The logs stay on disk, and the next start picks them up if there is a state file.
 
@@ -252,9 +252,9 @@ What you can lose:
 * **App crash or `kill -9`:** nothing that was saved, once the state file exists. It is first written when the first Exec finishes. If you crash before that, the next start is an empty run and you add your jobs again.
 * **Power cut or OS crash:** possibly the updates since the state file was last rewritten.
 
-If a crash or a full disk cuts off the last line of a log, `NewJsonSerializer` returns an error with the file and line number. That update was never fully saved, so delete the line and start again.
+If a crash or a full disk cuts off the last line of a log, `NewJsonSerializer` returns an error with the file and line number. That update was never fully saved, so delete the line and start again. If the lines just before it are jobs that it kicked, delete those too, or they are kicked twice.
 
-If you don't need to resume, use `NilSerializer`, which saves nothing.
+If you don't need to resume, make the run with `jorb.NewRun` and use `NilSerializer`, which saves nothing.
 
 # Processor
 This does all the work: construct it with an app context and states, then `Exec` a run. It blocks until processing finishes, invoking exec functions, JSON persistence, and the status listener as needed.
