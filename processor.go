@@ -536,9 +536,17 @@ func (s *StateExec[AC, OC, JC]) applyRateLimit(jobID string) {
 	if s.state.RateLimit == nil {
 		return
 	}
-	s.state.RateLimit.Wait(s.ctx)
+	s.state.RateLimit.Wait(withoutDeadline{s.ctx})
 	slog.Info("LimiterAllowed", "worker", s.i, "state", s.state.TriggerState, "job", jobID)
 }
+
+// withoutDeadline is a context that is canceled as usual but doesn't tell its deadline. If a [rate.Limiter] sees that a
+// job's turn comes after the deadline, it returns an error at once. The job would then run without waiting.
+type withoutDeadline struct{ context.Context }
+
+var _ context.Context = withoutDeadline{}
+
+func (withoutDeadline) Deadline() (time.Time, bool) { return time.Time{}, false }
 
 // deriveExecContext returns the context to pass to Exec. If the state has a Timeout, the context ends when the time is
 // up. The caller must call the returned function once Exec has returned.
