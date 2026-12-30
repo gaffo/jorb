@@ -68,6 +68,8 @@ func (r *Run[OC, JC]) encodeJobs() error {
 //
 // Use the overall context to store any state that all of the jobs will want access to instead of
 // storing it in the specific JobContexts
+//
+// To save the run with a [JsonSerializer], use the run that [NewJsonSerializer] returns instead.
 func NewRun[OC any, JC any](name string, oc OC) *Run[OC, JC] {
 	r := &Run[OC, JC]{
 		Name:    name,
@@ -79,8 +81,8 @@ func NewRun[OC any, JC any](name string, oc OC) *Run[OC, JC] {
 	return r
 }
 
-// generateJobID generates a short UUID-like identifier (8 chars hex).
-// Uses crypto/rand for randomness to avoid collisions.
+// generateJobID returns a random ID of 8 hex digits. In a large run two jobs can get the same one, so the caller
+// has to check that it is free.
 func generateJobID() string {
 	b := make([]byte, 4)
 	if _, err := rand.Read(b); err != nil {

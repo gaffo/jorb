@@ -12,18 +12,12 @@ type StatusListener interface {
 	StatusUpdate(status []StatusCount)
 }
 
-// NilStatusListener is a struct that implements the StatusListener interface with a no-op
-// implementation of the StatusUpdate method. It is useful when you don't need to receive
-// status updates or when you want to use a dummy status listener.
+// NilStatusListener is a [StatusListener] that ignores all updates. Passing nil to [NewProcessor] does the same.
 type NilStatusListener struct {
 }
 
-// StatusUpdate is a no-op implementation that does nothing. It satisfies the StatusListener
-// interface's StatusUpdate method requirement.
+// StatusUpdate does nothing.
 func (n NilStatusListener) StatusUpdate(status []StatusCount) {
 }
 
-// This line ensures that the NilStatusListener struct implements the StatusListener interface.
-// It is a way to verify at compile-time that the NilStatusListener struct correctly implements
-// the required methods of the StatusListener interface.
 var _ StatusListener = &NilStatusListener{}

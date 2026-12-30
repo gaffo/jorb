@@ -13,11 +13,14 @@ import (
 )
 
 const (
+	// TRIGGER_STATE_NEW is the state that [Run.AddJob] gives new jobs.
 	TRIGGER_STATE_NEW = "new"
 )
 
-// RateLimiter is an interface for rate limiting
+// RateLimiter limits how often a state's Exec is called. A *rate.Limiter from golang.org/x/time/rate works, and so
+// does [AIMDRateLimiter].
 type RateLimiter interface {
+	// Wait is called before every Exec call and returns when the job may run.
 	Wait(ctx context.Context) error
 }
 
@@ -38,61 +41,66 @@ type Timeout struct {
 	FailState string
 }
 
-// State represents a state in a state machine for job processing.
-// It defines the behavior and configuration for a particular state.
+// State describes one state that jobs can be in, and how to run the jobs in it.
 type State[AC any, OC any, JC any] struct {
 	// TriggerState is the string identifier for this state.
 	TriggerState string
 
-	// Exec is a function that executes the logic for jobs in this state.
-	// It takes the application context (AC), overall context (OC), and job context (JC) as input,
-	// and returns the updated job context (JC), the next state string,
-	// a slice of kick requests ([]KickRequest[JC]) for triggering other jobs,
-	// and an error (if any).
+	// Exec does the work for one job in this state. It gets the app context given to [NewProcessor], the run's
+	// Overall and the job's own context C. It returns the job's new context, its next state, any new jobs to
+	// start, and an error.
+	//
+	// The next state must be one of the processor's states. Return the same state to run the job again.
+	//
+	// An error doesn't stop the run. It is added to the job's StateErrors, and the job still goes to the state
+	// Exec returned, unless the call timed out (see [Timeout]). If the run was canceled and Exec returned an error,
+	// the job stays as it was.
+	//
+	// ctx is canceled when the run is stopped or the Timeout is up.
 	Exec func(ctx context.Context, ac AC, oc OC, jc JC) (JC, string, []KickRequest[JC], error)
 
-	// Terminal indicates whether this state is a terminal state,
-	// meaning that no further state transitions should occur after reaching this state.
+	// Terminal marks a state where jobs stop. It needs no Exec, and the run is finished when every job is in a
+	// terminal state.
 	Terminal bool
 
-	// Concurrency specifies the maximum number of concurrent executions allowed for this state.
+	// Concurrency is how many jobs in this state can execute at the same time. It must be at least 1. A terminal
+	// state doesn't use it, so leave it at 0 there.
 	Concurrency int
 
 	// RateLimit is an optional rate limiter for controlling the execution rate of this state. Useful when calling rate limited apis.
 	RateLimit RateLimiter
 
-	// Timeout optionally bounds how long a single Exec invocation may run.
-	// When nil (default) Exec runs without a deadline. When non-nil the
-	// processor wraps the per-job context with WithTimeout(Duration) and
-	// routes the job to FailState if the deadline expires. See [Timeout].
+	// Timeout optionally limits how long one Exec call may take. Nil means no limit. See [Timeout].
 	Timeout *Timeout
 }
 
-// KickRequest struct is a job context with a requested state that the
-// framework will expand into an actual job
+// KickRequest asks for a new job. Return it from a state's Exec to add a job while the run is executing.
 type KickRequest[JC any] struct {
-	C     JC
-	State string
+	C     JC     // The new job's context
+	State string // The state it starts in. Must be one of the processor's states.
 }
 
+// StatusCount says how many jobs are in one state. A [StatusListener] gets one for every state.
 type StatusCount struct {
 	State     string
-	Completed int
-	Executing int
-	Waiting   int
-	Terminal  bool
+	Completed int  // Jobs that ended in this state. Always 0 if the state isn't terminal.
+	Executing int  // Jobs handed to a worker, including those waiting for the rate limiter
+	Waiting   int  // Jobs waiting for a free worker
+	Terminal  bool // Whether this is a terminal state
 }
 
+// stateStorage keeps track of the jobs while a run executes: how many are waiting, executing and completed in
+// each state, and which ones are waiting for a free worker. It has no lock, because only one goroutine at a
+// time calls its methods.
 type stateStorage[AC any, OC any, JC any] struct {
-	// This is fine for package-internal use cases to directly iterate over
-	states []State[AC, OC, JC]
+	states []State[AC, OC, JC] // in the order given to NewProcessor
 
-	// These shouldn't be used outside stateStorage's methods
+	// Only use these through the methods below. The maps are keyed by state name.
 	stateMap            map[string]State[AC, OC, JC]
 	stateStatusMap      map[string]*StatusCount
-	stateWaitingJobsMap map[string][]Job[JC]
-	stateChan           map[string]chan Job[JC]
-	sortedStateNames    []string
+	stateWaitingJobsMap map[string][]Job[JC]    // jobs waiting for a free worker
+	stateChan           map[string]chan Job[JC] // jobs handed to the workers
+	sortedStateNames    []string                // the order of the status counts
 }
 
 func newStateStorageFromStates[AC any, OC any, JC any](states []State[AC, OC, JC]) stateStorage[AC, OC, JC] {
@@ -114,6 +122,8 @@ func newStateStorageFromStates[AC any, OC any, JC any](states []State[AC, OC, JC
 			State:    stateName,
 			Terminal: s.Terminal,
 		}
+		// Room for every job the state can execute at once, so runJob never blocks. The states have not been
+		// validated yet, and a negative size would panic.
 		bufSize := s.Concurrency
 		if bufSize < 0 {
 			bufSize = 0
@@ -164,6 +174,8 @@ func (s stateStorage[AC, OC, JC]) validate() error {
 	return nil
 }
 
+// runJob hands the job to the workers of its state. This never blocks: the caller makes sure the state has room,
+// and the channel holds as many jobs as the state's Concurrency.
 func (s stateStorage[AC, OC, JC]) runJob(job Job[JC]) {
 	s.stateStatusMap[job.State].Executing += 1
 	s.stateChan[job.State] <- job
@@ -179,6 +191,8 @@ func (s stateStorage[AC, OC, JC]) completeJob(job Job[JC]) {
 	s.stateStatusMap[job.State].Completed += 1
 }
 
+// processJob decides what happens to a job next. In a terminal state it is counted as completed. Otherwise it
+// goes to a worker, or waits if the state already has as many jobs executing as its Concurrency.
 func (s stateStorage[AC, OC, JC]) processJob(job Job[JC]) {
 	if s.isTerminal(job) {
 		s.completeJob(job)
@@ -246,24 +260,27 @@ func (s stateStorage[AC, OC, JC]) getStatusCounts() []StatusCount {
 	return ret
 }
 
-// Processor executes a job
+// Processor runs the jobs of a [Run] through their states. Use it for one [Processor.Exec] call only, and create
+// a new one to run again.
 type Processor[AC any, OC any, JC any] struct {
 	appContext     AC
 	serializer     Serializer[OC, JC]
 	stateStorage   stateStorage[AC, OC, JC]
 	statusListener StatusListener
-	returnChan     chan Return[JC]
-	wg             sync.WaitGroup
+	returnChan     chan Return[JC] // results sent back by the workers
+	wg             sync.WaitGroup  // the workers and process; Exec waits for them
 }
 
-// Return is a struct that contains a job and a list of kick requests
-// that is used for returning job updates to the system
+// Return is what a worker sends back to the processor after one Exec call.
 type Return[JC any] struct {
-	PriorState   string
-	Job          Job[JC]
+	PriorState   string  // The state the job was in when Exec was called
+	Job          Job[JC] // The job with its new context, state and errors
 	KickRequests []KickRequest[JC]
 }
 
+// NewProcessor creates a processor for the given states. ac is passed to every Exec call. serializer and
+// statusListener can be nil if you don't need saving or status updates. It returns an error if a state is set up
+// wrong, for example without an Exec function.
 func NewProcessor[AC any, OC any, JC any](ac AC, states []State[AC, OC, JC], serializer Serializer[OC, JC], statusListener StatusListener) (*Processor[AC, OC, JC], error) {
 	p := &Processor[AC, OC, JC]{
 		appContext:     ac,
@@ -425,6 +442,8 @@ func (p *Processor[AC, OC, JC]) shutdown() {
 	close(p.returnChan)
 }
 
+// StateExec is one worker. It runs jobs of a single state, one at a time. The processor starts as many per state
+// as the state's Concurrency; programs that use jorb don't need it.
 type StateExec[AC any, OC any, JC any] struct {
 	ctx        context.Context
 	ac         AC
@@ -432,7 +451,7 @@ type StateExec[AC any, OC any, JC any] struct {
 	state      State[AC, OC, JC]
 	jobChan    <-chan Job[JC]
 	returnChan chan<- Return[JC]
-	i          int
+	i          int // worker number within the state, for the logs
 	wg         *sync.WaitGroup
 }
 
@@ -486,9 +505,8 @@ func (s *StateExec[AC, OC, JC]) executeOne(j Job[JC]) Return[JC] {
 	return rtn
 }
 
-// applyRateLimit blocks on the configured rate limiter, if any, until a token
-// is available. Logs the unblock event for traceability when a limiter is set.
-// No-op when RateLimit is nil.
+// applyRateLimit waits until the state's rate limiter lets the job run. Without a limiter it returns at once. An
+// error from the limiter is ignored.
 func (s *StateExec[AC, OC, JC]) applyRateLimit(jobID string) {
 	if s.state.RateLimit == nil {
 		return
@@ -534,10 +552,8 @@ func (s *StateExec[AC, OC, JC]) classifyResult(j *Job[JC], err error, priorState
 	slog.Info("Execution complete", "job", j.Id, "state", s.state.TriggerState, "newState", j.State, "kickRequests", kickCount)
 }
 
-// applyRateLimitErrorBackoff applies an AIMD multiplicative-decrease step when
-// err is a RateLimitError and the configured limiter implements
-// BackoffRateLimiter. When a RateLimitError surfaces against a non-adaptive
-// limiter the signal is logged at debug since it has no actionable target.
+// applyRateLimitErrorBackoff tells the state's rate limiter to slow down if err is a [RateLimitError].
+// A limiter that can't change its speed is left alone, with a debug log line.
 func (s *StateExec[AC, OC, JC]) applyRateLimitErrorBackoff(err error) {
 	if !IsRateLimitError(err) {
 		return
@@ -552,16 +568,17 @@ func (s *StateExec[AC, OC, JC]) applyRateLimitErrorBackoff(err error) {
 	}
 }
 
-// applyRateLimitSuccess applies an AIMD additive-increase step on a successful
-// Exec when the limiter is adaptive. No-op for non-adaptive or absent limiters.
+// applyRateLimitSuccess tells the state's rate limiter that Exec succeeded, so that it can speed up. Limiters that
+// can't change their speed are left alone.
 func (s *StateExec[AC, OC, JC]) applyRateLimitSuccess() {
 	if backoff, ok := s.state.RateLimit.(BackoffRateLimiter); ok {
 		backoff.OnSuccess()
 	}
 }
 
+// execFunc starts the workers of one state, each in its own goroutine. They take jobs from the state's channel
+// and send the results to returnChan. The labels show which worker is which in a CPU profile.
 func (p *Processor[AC, OC, JC]) execFunc(ctx context.Context, state State[AC, OC, JC], overallContext OC, wg *sync.WaitGroup) {
-	// Make workers for each, they just process and fire back to the central channel
 	for i := 0; i < state.Concurrency; i++ {
 		p.wg.Add(1)
 		stateExec := StateExec[AC, OC, JC]{
