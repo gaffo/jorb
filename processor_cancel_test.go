@@ -195,3 +195,37 @@ func TestProcessor_CancelDoesNotStartRateLimitedJobs(t *testing.T) {
 	require.ErrorIs(t, p.Exec(ctx, r), context.Canceled)
 	require.EqualValues(t, 1, started.Load())
 }
+
+// Jobs that are waiting for the rate limiter must keep waiting when the run's context has a deadline, and not start
+// when the deadline passes.
+func TestProcessor_DeadlineDoesNotStartRateLimitedJobs(t *testing.T) {
+	var started atomic.Int64 // how many times Exec was called
+	// The limiter lets one job through per hour. Allow uses up the first turn, so every job has to wait for hours.
+	limiter := rate.NewLimiter(rate.Every(time.Hour), 1)
+	require.True(t, limiter.Allow())
+	states := []State[struct{}, struct{}, struct{}]{
+		{
+			TriggerState: TRIGGER_STATE_NEW,
+			Concurrency:  20,
+			RateLimit:    limiter,
+			Exec: func(context.Context, struct{}, struct{}, struct{}) (struct{}, string, []KickRequest[struct{}], error) {
+				started.Add(1)
+				return struct{}{}, "done", nil, nil
+			},
+		},
+		{TriggerState: "done", Terminal: true},
+	}
+	r := NewRun[struct{}, struct{}]("deadline", struct{}{})
+	for i := 0; i < 100; i++ {
+		r.AddJob(struct{}{})
+	}
+	p, err := NewProcessor(struct{}{}, states, &NilSerializer[struct{}, struct{}]{}, nil)
+	require.NoError(t, err)
+	// The run ends after 100ms, long before any job's turn. If the limiter knew that, it would tell the workers at once
+	// that waiting is pointless, and jorb would run their jobs right away.
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	// The jobs keep Exec waiting until the deadline. It would return nil if they had all run.
+	require.ErrorIs(t, p.Exec(ctx, r), context.DeadlineExceeded)
+	require.Zero(t, started.Load())
+}
