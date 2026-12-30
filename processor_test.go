@@ -1522,11 +1522,7 @@ func TestTimeout_NotExceededRunsToCompletion(t *testing.T) {
 	}
 }
 
-// TestTimeout_ParentCancelDoesNotMasquerade verifies that cancelling the outer
-// context returned from p.Exec does not surface as a "timed out" classification.
-// The deadline disambiguation in the worker requires the parent ctx to still be
-// healthy at the moment DeadlineExceeded is observed; otherwise the original
-// error must propagate.
+// Test that a job in a state with a Timeout doesn't count as timed out when the run is canceled.
 func TestTimeout_ParentCancelDoesNotMasquerade(t *testing.T) {
 	t.Parallel()
 
@@ -1561,14 +1557,9 @@ func TestTimeout_ParentCancelDoesNotMasquerade(t *testing.T) {
 	execErr := p.Exec(parentCtx, r)
 	assert.ErrorIs(t, execErr, context.Canceled)
 
-	// The error logged on the job (if any) must be the original ctx.Canceled,
-	// not a "timed out" reclassification. The worker may also exit before
-	// updating the run, in which case the job stays in TRIGGER_STATE_NEW.
 	for _, j := range r.Jobs {
-		for _, msg := range j.StateErrors[TRIGGER_STATE_NEW] {
-			assert.NotContains(t, msg, "timed out after",
-				"parent cancellation must not surface as a timeout: %q", msg)
-		}
+		assert.Equal(t, TRIGGER_STATE_NEW, j.State)
+		assert.Empty(t, j.StateErrors)
 	}
 }
 

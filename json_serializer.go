@@ -314,14 +314,10 @@ func (w *JsonSerializer[OC, JC]) openCurrentLog() error {
 	return nil
 }
 
-// JobUpdate saves one or more changed jobs. The [Processor] calls it each time an Exec has returned, with the jobs that
-// Exec kicked and then the job itself. Only after that does it start their next Exec.
+// JobUpdate saves changed jobs by adding them to the log in one write. The [Processor] calls it with each finished job
+// and the jobs it kicked. It also starts a full write in the background if none is running.
 //
-// JobUpdate adds the jobs to the log in the order given. It never waits for run.json to be rewritten. If no full write
-// is running, it starts one in the background, so the log stays short.
-//
-// An error means that nothing can be saved any more: every later call fails too, and the caller must stop running
-// jobs. If a full write fails in the background, the next JobUpdate or Close returns its error.
+// After an error nothing can be saved any more, so the caller must stop running jobs.
 func (w *JsonSerializer[OC, JC]) JobUpdate(jobs ...Job[JC]) error {
 	w.logMu.Lock()
 	defer w.logMu.Unlock()
