@@ -24,20 +24,20 @@ type RateLimiter interface {
 	Wait(ctx context.Context) error
 }
 
-// Timeout caps the wall-clock duration of a single Exec invocation for a State.
-// When the deadline expires the worker routes the job to FailState and records
-// a "timed out after <duration>" entry in the job's StateErrors. The timeout
-// applies per attempt; a state that re-enqueues itself for retry receives a
-// fresh window on each invocation. Outer cancellation of the Processor's
-// context propagates as the original error and does not get reclassified as a
-// timeout. A nil Timeout (default) disables the deadline. Setting Timeout on a
-// terminal State is permitted but inert: terminal states never invoke Exec, so
-// the deadline never fires. Set on State.Timeout.
+// Timeout limits how long each Exec call of a state may take. It applies to all jobs in the state. A job that runs in
+// the same state again gets the full time again.
+//
+// When the time is up, the ctx given to Exec is canceled. If Exec then returns [context.DeadlineExceeded], the job goes
+// to FailState, and "timed out after <duration>" is added to its StateErrors.
+//
+// If the run is canceled and Exec returns an error, that is not a timeout: the job keeps its state, and Exec runs
+// again when the run is resumed.
+//
+// Set it on State.Timeout. Nil means no limit. A terminal state never calls Exec, so there it does nothing.
 type Timeout struct {
-	// Duration is the deadline applied to each Exec call. Must be positive.
+	// Duration is how long one Exec call may take. It must be more than 0.
 	Duration time.Duration
-	// FailState is the state to transition the job into when the deadline
-	// expires. Must be a registered state in the Processor's state set.
+	// FailState is the state a job goes to when it times out. It must be one of the processor's states.
 	FailState string
 }
 
@@ -304,10 +304,20 @@ func (p *Processor[AC, OC, JC]) init() {
 		p.statusListener = &NilStatusListener{}
 	}
 
-	p.returnChan = make(chan Return[JC], 256)
+	// returnChan has room for one result per worker, so a worker never has to wait to send one.
+	workers := 0
+	for _, state := range p.stateStorage.states {
+		if !state.Terminal { // terminal states have no workers
+			workers += state.Concurrency
+		}
+	}
+	p.returnChan = make(chan Return[JC], workers)
 }
 
-// Exec this big work function, this does all the crunching
+// Exec runs the jobs in r until every job is in a terminal state.
+//
+// If ctx is canceled first, Exec starts no more jobs and waits for the ones that are running. It saves those that
+// finished without an error, and returns ctx's error. All other jobs keep their state, and run when the run is resumed.
 func (p *Processor[AC, OC, JC]) Exec(ctx context.Context, r *Run[OC, JC]) error {
 	p.init()
 
@@ -343,14 +353,17 @@ func (p *Processor[AC, OC, JC]) Exec(ctx context.Context, r *Run[OC, JC]) error 
 	})
 
 	p.wg.Wait()
+
+	// All workers have stopped. After a cancel, some of their results can still be in returnChan. Save those too, or
+	// that work would be done again on resume.
+	for len(p.returnChan) > 0 {
+		p.handleReturn(r, <-p.returnChan)
+	}
 	return ctx.Err()
 }
 
 func (p *Processor[AC, OC, JC]) process(ctx context.Context, r *Run[OC, JC], wg *sync.WaitGroup) {
-	defer func() {
-		p.shutdown()
-		wg.Done()
-	}()
+	defer wg.Done()
 
 	// Enqueue the jobs to start
 	for _, job := range r.Jobs {
@@ -363,7 +376,7 @@ func (p *Processor[AC, OC, JC]) process(ctx context.Context, r *Run[OC, JC], wg 
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return // canceled: the workers stop by themselves, and then Processor.Exec saves the results that are left
 		case completedJob := <-p.returnChan:
 			needsStatusUpdate := p.handleReturn(r, completedJob)
 
@@ -385,15 +398,16 @@ func (p *Processor[AC, OC, JC]) process(ctx context.Context, r *Run[OC, JC], wg 
 			}
 
 			if p.stateStorage.allJobsAreTerminal(r) && !p.stateStorage.hasExecutingJobs() {
+				p.shutdown()
 				return
 			}
 		}
 	}
 }
 
-// handleReturn is called with the result of each Exec. It stores and saves the job and the jobs it kicked. Then it
-// gives the worker that is free now the next job waiting for that state, and passes the saved jobs on to their next
-// states. It reports whether the status counts changed.
+// handleReturn is called with each result a worker sends back. It stores and saves the job and the jobs it kicked.
+// Then it gives the worker that is free now the next job waiting for that state, and passes the saved jobs on to their
+// next states. It reports whether the status counts changed.
 //
 // A job and its kicks must be stored and saved together. A job that is saved as done never runs again, so
 // if it were saved without its kicks, nothing would ever create them.
@@ -433,13 +447,11 @@ func (p *Processor[AC, OC, JC]) updateStatus() {
 	p.statusListener.StatusUpdate(p.stateStorage.getStatusCounts())
 }
 
+// shutdown stops the workers once every job is done, by closing the channels they get jobs from.
 func (p *Processor[AC, OC, JC]) shutdown() {
-	// close all of the channels
 	for _, state := range p.stateStorage.states {
 		p.stateStorage.closeJobChannelForState(state.TriggerState)
 	}
-	// close ourselves down
-	close(p.returnChan)
 }
 
 // StateExec is one worker. It runs jobs of a single state, one at a time. The processor starts as many per state
@@ -470,39 +482,52 @@ func (s *StateExec[AC, OC, JC]) Run() {
 			if !more {
 				return
 			}
-			rtn := s.executeOne(j)
-			slog.Info("Returning job", "job", rtn.Job.Id, "newState", rtn.Job.State)
-			if s.ctx.Err() != nil {
-				return
+			rtn, interrupted := s.executeOne(j)
+			if interrupted {
+				return // nothing is saved, so the job resumes with its previously saved state
 			}
+			slog.Info("Returning job", "job", rtn.Job.Id, "newState", rtn.Job.State)
 			s.returnChan <- rtn
 			slog.Info("Returned job", "job", rtn.Job.Id, "newState", rtn.Job.State)
 		}
 	}
 }
 
-// executeOne handles one job end-to-end: rate-limit gate, deadline-wrapped
-// Exec, and result classification (timeout / error / success). The returned
-// Return is ready to send on the processor's return channel.
-func (s *StateExec[AC, OC, JC]) executeOne(j Job[JC]) Return[JC] {
-	// Job is passed by value but StateErrors is a map: clone so we don't race
-	// persistence reading r.Jobs.
+// executeOne does everything for one job. It waits for the rate limiter, calls Exec, and works out the job's new state
+// from what Exec returned.
+//
+// interrupted is true if the run was canceled before Exec started, or if it was canceled and Exec returned an error.
+// The caller must then not save the result. If Exec returned no error, the result counts, even if the run was canceled
+// in the meantime.
+func (s *StateExec[AC, OC, JC]) executeOne(j Job[JC]) (rtn Return[JC], interrupted bool) {
+	// Work on a copy of StateErrors, because the run still has the same map.
 	j.StateErrors = cloneStateErrorsMap(j.StateErrors)
 
 	s.applyRateLimit(j.Id)
+	// The run may have been canceled while this job waited for the rate limiter. If so, don't start it.
+	if s.ctx.Err() != nil {
+		return rtn, true
+	}
 
 	priorState := j.State
-	rtn := Return[JC]{PriorState: priorState}
+	rtn = Return[JC]{PriorState: priorState}
 	slog.Info("Executing job", "job", j.Id, "state", s.state.TriggerState)
 
 	execCtx, cancel := s.deriveExecContext()
 	var err error
 	j.C, j.State, rtn.KickRequests, err = s.state.Exec(execCtx, s.ac, s.oc, j.C)
+	// It takes both to be interrupted. An error without a cancel is a normal failure, which is saved. A cancel without
+	// an error means that Exec finished its work anyway, so that is saved too.
+	runCanceled := s.ctx.Err() != nil
+	interrupted = runCanceled && err != nil
 	cancel()
+	if interrupted {
+		return rtn, true
+	}
 
 	s.classifyResult(&j, err, priorState, len(rtn.KickRequests))
 	rtn.Job = j
-	return rtn
+	return rtn, false
 }
 
 // applyRateLimit waits until the state's rate limiter lets the job run. Without a limiter it returns at once. An
@@ -515,10 +540,8 @@ func (s *StateExec[AC, OC, JC]) applyRateLimit(jobID string) {
 	slog.Info("LimiterAllowed", "worker", s.i, "state", s.state.TriggerState, "job", jobID)
 }
 
-// deriveExecContext returns the context to pass to Exec along with a cancel
-// function the caller MUST call. When Timeout is configured the context carries
-// a deadline; otherwise the worker context is returned with a no-op cancel so
-// callers can always invoke cancel without a nil check.
+// deriveExecContext returns the context to pass to Exec. If the state has a Timeout, the context ends when the time is
+// up. The caller must call the returned function once Exec has returned.
 func (s *StateExec[AC, OC, JC]) deriveExecContext() (context.Context, context.CancelFunc) {
 	if s.state.Timeout == nil {
 		return s.ctx, func() {}
@@ -526,16 +549,13 @@ func (s *StateExec[AC, OC, JC]) deriveExecContext() (context.Context, context.Ca
 	return context.WithTimeout(s.ctx, s.state.Timeout.Duration)
 }
 
-// classifyResult mutates j in place based on the outcome of Exec: a deadline
-// expiry triggers a Timeout-driven transition to FailState, a generic error is
-// recorded against priorState (with optional AIMD backoff), and a success
-// triggers AIMD additive-increase. priorState is the state Exec was invoked
-// from; kickCount is included in slog metadata.
+// classifyResult updates j after Exec returned err. A job that timed out goes to the Timeout's FailState, and any error
+// is added to the job's StateErrors under priorState, the state it ran in. It also tells the rate limiter if the
+// call succeeded or hit a rate limit. kickCount is only logged.
 func (s *StateExec[AC, OC, JC]) classifyResult(j *Job[JC], err error, priorState string, kickCount int) {
-	// Distinguish our deadline from outer cancellation: only reclassify when
-	// the parent context is still healthy. Otherwise the user killed the run
-	// and the original error should propagate.
-	if s.state.Timeout != nil && errors.Is(err, context.DeadlineExceeded) && s.ctx.Err() == nil {
+	// A timeout error here is never a cancel of the run, because executeOne doesn't call classifyResult if the run was
+	// canceled and Exec returned an error.
+	if s.state.Timeout != nil && errors.Is(err, context.DeadlineExceeded) {
 		j.StateErrors[priorState] = append(j.StateErrors[priorState],
 			fmt.Sprintf("timed out after %s", s.state.Timeout.Duration))
 		j.State = s.state.Timeout.FailState
