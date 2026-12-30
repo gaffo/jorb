@@ -327,8 +327,7 @@ main:
 
 **This is the trick:** almost everything starts out as `terminal: true`, so jobs that get there just wait. 
 Once you've written the code for a state, you turn it on with `terminal: false`, and on the next run all of the 
-jobs waiting there continue.
-// CR: we also leverage concurrency: 1 to work on one of these at a time
+jobs waiting there continue. While you're still writing it, keep it at `concurrency: 1`, so you work on one job at a time.
 
 Cool, now just implement `listFiles`. It walks down the list of the OC's bucket and path, one page per call, and kicks a `ProcessPage` job for each page:
 
@@ -404,7 +403,7 @@ FetchFile-UnknownError:
 ```
 
 And just route anything to that... Once you know what to do with them, 
-[move those jobs back](#moving-jobs-to-another-state) to `FetchFile`.
+you move those jobs back to `FetchFile`.
 
 For stuff you do know how to do, just write the file out to the output path and go on:
 
@@ -426,7 +425,34 @@ fetchFile(ctx, ac, oc, jc):
   return jc, ExtractFile
 ```
 
-// CR: Add notes about how you can look at the unknown errors and the error that is in the list to see what all went wrong
+To see what all went wrong, look in `run.json` at the jobs in `FetchFile-UnknownError`. 
+Every error a job got is in its `StateErrors`, listed under the state it happened in, newest last:
+
+```json
+"428c7e6b->0->9": {
+  "Id": "428c7e6b->0->9",
+  "C": {"FilePath": "logs/10.gz", "LocalPath": "/tmp/logs/10.gz"},
+  "State": "FetchFile-UnknownError",
+  "StateErrors": {
+    "FetchFile": ["rate limit exceeded: 503 Slow Down", "403 Access Denied"]
+  },
+  "LastUpdate": "2026-12-30T14:23:27.73-08:00"
+}
+```
+
+So this one had to slow down once, and then got the error that stopped it. With thousands of jobs, let `jq` count the last error of each one:
+
+```sh
+jq -r '.Jobs[] | select(.State == "FetchFile-UnknownError") | .StateErrors.FetchFile[-1]' run.json | sort | uniq -c | sort -rn
+```
+
+```
+  10 403 Access Denied
+   3 no space left on device
+```
+
+If your errors have something unique in them, like a file name or a request id, leave that out in `fetchFile` or they won't add up. 
+Fix the biggest one, [move those jobs back](#moving-jobs-to-another-state), and run it again.
 
 The S3 client is in the AC, because all jobs share it. The rename comes last, so a file at `localPath` is always a whole one. If you kill the app halfway through a download, the job just runs again and writes over the half file.
 
