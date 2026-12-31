@@ -14,6 +14,10 @@ After cloning, wire git to the committed hooks once:
 
 `pre-commit` and `pre-push` run build and tests. `commit-msg` checks the format below. Use `git commit --no-verify` or `git push --no-verify` only when you fully intend to skip checks (avoid for normal PRs).
 
+## Tests
+
+Write a comment on every test that says what it does and what would go wrong without the code it tests. Inside the test, explain each part that isn't obvious: why the numbers are what they are, what a sleep or timeout waits for, how a fake or helper leads to the situation, and why an assertion allows what it allows. A reader should be able to follow the test without working it out from the code.
+
 ## Wire format
 
 People resume runs after upgrading jorb, so changing the format of the checkpoint or the write log is a breaking change. `wire_format_test.go` checks the code against files in `testdata/wire/` that were written by a released version.

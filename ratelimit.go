@@ -99,9 +99,10 @@ type AIMDRateLimiterConfig struct {
 //
 // Set it as a state's RateLimit and return a [RateLimitError] from Exec when a call hits the limit.
 type AIMDRateLimiter struct {
-	lim   *rate.Limiter // does the actual waiting, at the current rate
-	clock Clock
-	mu    sync.Mutex // guards current, lastBackoff and lastIncrease
+	waitMu sync.Mutex    // held by the one worker that waits for lim, see Wait
+	lim    *rate.Limiter // does the actual waiting, at the current rate
+	clock  Clock
+	mu     sync.Mutex // guards current, lastBackoff and lastIncrease
 
 	current float64
 	min     float64
@@ -163,8 +164,17 @@ func NewAIMDRateLimiterWithConfig(cfg AIMDRateLimiterConfig) *AIMDRateLimiter {
 	return a
 }
 
-// Wait blocks until the limiter permits an event or ctx is cancelled.
+// Wait blocks until the next call may go out, or returns an error once ctx is canceled.
+//
+// lim picks the time of a call when its wait starts, and keeps to it even if the rate changes. So only one worker at a
+// time waits for lim, and the others wait for waitMu. They get their time after that, at the rate of that moment.
+//
+// This doesn't hold up a shutdown. A cancel ends the wait for lim at once, and the workers behind it, which are
+// canceled too, then return one after the other without waiting. Only if two runs share a limiter can a canceled
+// worker have to wait, for the workers of the other run that are ahead of it.
 func (a *AIMDRateLimiter) Wait(ctx context.Context) error {
+	a.waitMu.Lock()
+	defer a.waitMu.Unlock()
 	return a.lim.Wait(ctx)
 }
 
