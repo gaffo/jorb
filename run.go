@@ -1,3 +1,5 @@
+// Run, which holds all the jobs of one batch: making one, adding jobs to it and updating them.
+
 package jorb
 
 import (
@@ -28,7 +30,7 @@ type Run[OC any, JC any] struct {
 	encoded map[string]json.RawMessage
 }
 
-const addJobDuringRunMessage = "jorb: AddJob/AddJobWithState called while the run is executing; return a KickRequest from Exec instead"
+const addJobDuringRunMessage = "jorb: AddJob called while the run is executing; return a KickRequest from Exec instead"
 
 func (r *Run[OC, JC]) setRunning(running bool) {
 	r.m.Lock()
@@ -122,9 +124,9 @@ func (r *Run[OC, JC]) updateJobs(jobs []Job[JC]) {
 	}
 }
 
-// AddJobWithState adds a job in the given state. Call it before [Processor.Exec]; it panics while the
-// run is executing. To add jobs from inside a state's Exec, return a [KickRequest].
-func (r *Run[OC, JC]) AddJobWithState(jc JC, state string) {
+// addJobWithState adds a job in the given state. It panics while the run is executing. Tests use it to start a job
+// in a later state.
+func (r *Run[OC, JC]) addJobWithState(jc JC, state string) {
 	r.m.Lock()
 	defer r.m.Unlock()
 
@@ -152,9 +154,19 @@ func (r *Run[OC, JC]) AddJobWithState(jc JC, state string) {
 	r.Jobs[id] = j.UpdateLastEvent()
 }
 
-// AddJob adds a job in [TRIGGER_STATE_NEW]. Like [Run.AddJobWithState], it panics while the run is executing.
+// AddJob adds a job in [TRIGGER_STATE_NEW]. Call it before [Processor.Exec]; it panics while the run is executing.
+// To add jobs from inside a state's Exec, return a [KickRequest].
 func (r *Run[OC, JC]) AddJob(jc JC) {
-	r.AddJobWithState(jc, TRIGGER_STATE_NEW)
+	r.addJobWithState(jc, TRIGGER_STATE_NEW)
+}
+
+// IsEmpty reports whether the run has no jobs. After [NewJsonSerializer] that means there is no saved run to
+// resume, so the program should add its jobs.
+func (r *Run[OC, JC]) IsEmpty() bool {
+	r.m.Lock()
+	defer r.m.Unlock()
+
+	return len(r.Jobs) == 0
 }
 
 // patchNextKickCounts makes sure that each job's NextKick is higher than the numbers of the jobs it already kicked, so

@@ -1,3 +1,6 @@
+// Tests for how JsonSerializer saves a run while it executes: the log, the full writes in the background, failed writes
+// and Close.
+
 package jorb
 
 import (
@@ -465,7 +468,7 @@ func TestProcessor_SavesJobBeforeItsNextExec(t *testing.T) {
 	}
 	run := NewRun[MyOverallContext, MyJobContext]("order", MyOverallContext{})
 	for i := 0; i < 5; i++ {
-		run.AddJobWithState(MyJobContext{Name: fmt.Sprint("job", i)}, "first")
+		run.addJobWithState(MyJobContext{Name: fmt.Sprint("job", i)}, "first")
 	}
 	p, err := NewProcessor(MyAppContext{}, states, log, &NilStatusListener{})
 	require.NoError(t, err)
@@ -481,7 +484,7 @@ func TestProcessor_ExecMayChangeMapsInPlace(t *testing.T) {
 	ws, run, err := NewJsonSerializer[MyOverallContext, mapJC](filepath.Join(t.TempDir(), "state.json"))
 	require.NoError(t, err)
 	for i := 0; i < 200; i++ {
-		run.AddJobWithState(mapJC{M: map[string]int{}}, "work")
+		run.addJobWithState(mapJC{M: map[string]int{}}, "work")
 	}
 	states := []State[MyAppContext, MyOverallContext, mapJC]{
 		{TriggerState: "work", Concurrency: 16, Exec: func(_ context.Context, _ MyAppContext, _ MyOverallContext, jc mapJC) (mapJC, string, []KickRequest[mapJC], error) {
@@ -528,7 +531,7 @@ func TestProcessor_FullWriteHasNoDirtyReads(t *testing.T) {
 	value := func(s string) dirtyJC {
 		return dirtyJC{Own: ownJSON{map[string]string{"k": s}}, Map: map[string]string{"k": s}, Nested: map[string][]string{"k": {s}}, Slice: []string{s}, Ptr: &s, Big: big.NewInt(int64(len(s)))}
 	}
-	run.AddJobWithState(value("clean"), "work")
+	run.addJobWithState(value("clean"), "work")
 
 	halfway, release := make(chan struct{}), make(chan struct{})
 	states := []State[MyAppContext, MyOverallContext, dirtyJC]{
@@ -634,7 +637,7 @@ func TestProcessor_SavesTypesThatLockThemselves(t *testing.T) {
 				if !shared {
 					jc = newCountsJC()
 				}
-				run.AddJobWithState(jc, "work")
+				run.addJobWithState(jc, "work")
 			}
 			if shared {
 				want = jobs * execs
@@ -658,7 +661,7 @@ func TestProcessor_NilSerializerDoesNotEncodeJobs(t *testing.T) {
 	run := NewRun[MyOverallContext, countsJC]("nil", MyOverallContext{})
 	jc := newCountsJC()
 	for i := 0; i < 50; i++ {
-		run.AddJobWithState(jc, "work")
+		run.addJobWithState(jc, "work")
 	}
 	runCounts[MyOverallContext](t, nil, run, 20)
 	require.Equal(t, 50*20, jc.Counts.Map.m["99"])
@@ -669,7 +672,7 @@ func TestProcessor_ExecFailsWhenJobCannotBeEncoded(t *testing.T) {
 	t.Parallel()
 	ws, run, err := NewJsonSerializer[MyOverallContext, any](filepath.Join(t.TempDir(), "state.json"))
 	require.NoError(t, err)
-	run.AddJobWithState(func() {}, "work")
+	run.addJobWithState(func() {}, "work")
 	states := []State[MyAppContext, MyOverallContext, any]{
 		{TriggerState: "work", Concurrency: 1, Exec: func(_ context.Context, _ MyAppContext, _ MyOverallContext, jc any) (any, string, []KickRequest[any], error) {
 			t.Error("Exec ran for a job that can't be saved")
@@ -697,7 +700,7 @@ func TestProcessor_KicksMaySharePartsOfTheirContext(t *testing.T) {
 	ws, run, err := NewJsonSerializer[MyOverallContext, sharingJC](cp)
 	require.NoError(t, err)
 	now, hidden := time.Now(), 0
-	run.AddJobWithState(sharingJC{At: now, Any: map[string]any{"a": []any{1.0}}, Counts: map[string]int{}, Hidden: &hidden}, "parent")
+	run.addJobWithState(sharingJC{At: now, Any: map[string]any{"a": []any{1.0}}, Counts: map[string]int{}, Hidden: &hidden}, "parent")
 	states := []State[MyAppContext, MyOverallContext, sharingJC]{
 		{TriggerState: "parent", Concurrency: 1, Exec: func(_ context.Context, _ MyAppContext, _ MyOverallContext, jc sharingJC) (sharingJC, string, []KickRequest[sharingJC], error) {
 			jc.Counts["n"] = 7
