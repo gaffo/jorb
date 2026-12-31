@@ -206,7 +206,15 @@ When the API turns you away, return a `RateLimitError` and the same state to try
 return jc, jorb.TRIGGER_STATE_NEW, nil, &jorb.RateLimitError{Err: err}
 ```
 
-AIMD stands for Additive Increase, Multiplicative Decrease. Each `RateLimitError` halves the rate, at most once per 500ms, and successful calls raise it by 1 per second, normally at most once a second. The rate stays within the bounds, but a burst at the start or after a quiet moment can briefly go over it. You can tune this with [`NewAIMDRateLimiterWithConfig`](ratelimit.go). With a fixed limit, a `RateLimitError` is only recorded on the job.
+AIMD stands for Additive Increase, Multiplicative Decrease, but this one goes up
+by a percentage. Successful calls raise the rate by 2% a second, or by 0.5 calls
+per second if that is more, and each `RateLimitError` lowers it by 15%, at most
+once per 500ms. So it keeps testing the limit, and a few rejected calls are
+normal. It only climbs while you use at least half of the rate. The rate stays
+within the bounds, but a burst at the start or after a quiet moment can briefly
+go over it. You can tune this with
+[`NewAIMDRateLimiterWithConfig`](ratelimit.go). With a fixed limit, a
+`RateLimitError` is only recorded on the job.
 
 ## Timeouts
 It's a good idea to give each state its own timeout, because a git add should take a lot less time than a build.

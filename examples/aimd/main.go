@@ -55,9 +55,9 @@ func main() {
 			Exec: processJob,
 			// How many jobs in this state can run at the same time.
 			Concurrency: 5,
-			// How many calls per second all those jobs make together. It starts at 10. Each RateLimitError
-			// halves it, at most once per 500ms, and successful calls raise it by 1, normally at most once a
-			// second. It stays between 1 and 50.
+			// How many calls per second all those jobs make together. It starts low, at 10, because we don't
+			// know the API's limit. Successful calls raise it by 2% a second, and by at least 0.5. Each
+			// RateLimitError lowers it by 15%, at most once per 500ms. It stays between 1 and 50.
 			RateLimit: jorb.NewAIMDRateLimiter(10, 1, 50),
 		},
 		// A terminal state is where a job stops. It needs no Exec, because its jobs are not run any more, and
