@@ -1,55 +1,74 @@
-# AIMD hidden-capacity scenarios
+# How AIMDRateLimiter finds an API's limit
 
-This note matches the **simulation model** in [`aimd_scenario_test.go`](../../aimd_scenario_test.go) at the repository root: each **step**, the client compares its AIMD **`Current()`** rate to a **hidden** API ceiling. If `Current() > trueTPS`, the API returns 429 → **`Backoff()`**; otherwise the request succeeds → **`OnSuccess()`** (with the same fake-clock tuning as the unit tests: 1 ms between additive steps, backoff merge disabled for deterministic stepping).
+These charts show the rate of an [`AIMDRateLimiter`](../../ratelimit.go) with
+its default settings, against an API whose limit it doesn't know. The time is
+what you would really see.
 
-That model abstracts “I don’t know whether this caller is allowed 10 TPS or 10,000 TPS” into something observable: **throttle vs success**. Production APIs add token buckets, bursts, and concurrency; this is a **qualitative** picture of how jorb’s AIMD behaves.
+While calls succeed, the rate goes up by 2% every second, and by at least 0.5
+calls per second. When a call is rejected, it goes down by 15%. So once the
+limiter has found the limit it goes up and down between about 90% and 107% of
+it, and has a call rejected about every 8 seconds. With a limit below 25 calls
+per second it is more often, because 0.5 is more than 2% there. At 10 it is
+about every 2 seconds, and the rate stays between 85% and 100% of the limit.
 
-## High-quota user (10,000 TPS ceiling), conservative start
+The API here is a simple one: it accepts calls up to its limit, with short
+bursts, and rejects the rest. The calls go out one after another and take no
+time. With real APIs more calls are rejected and the rate moves less evenly,
+because many calls run at once and results take time to come back. Some APIs
+also count calls per minute or hour.
 
-**Parameters:** true ceiling **10,000 TPS**, AIMD **initial 50**, **min 1**, **max 15,000**, **30,000** steps.
+## Starting low
 
-![AIMD rate vs time for high-quota scenario](charts/scenario_high_quota_10k.png)
+The limit is 10,000 calls per second, and the limiter starts at 50. It gets
+there in about 4.5 minutes:
 
-The series **ramps up** from the conservative initial rate: each successful step adds **+1 req/s** (subject to the increase interval in real configs). Once `Current()` crosses the true ceiling, 429s drive **×0.5** backoffs, so you see a **sawtooth**: climb, drop, climb again. The **red dashed line** is the unknown true cap; the **blue** curve is what AIMD “thinks” the safe rate is. Late in the run, the average level sits **near the ceiling** even though any single snapshot can be mid-sawtooth (e.g. just after a backoff).
+![The rate climbs from 50 to 10,000 in about 4.5 minutes and then stays close to it](charts/scenario_high_quota_10k.png)
 
-**Takeaway:** If most users are low-cap but **you** are high-cap, starting **low** avoids hammering the API while AIMD **discovers** headroom and stabilizes **under** your configured **max** (here 15,000).
+The limit is 100, and the limiter starts at 20:
 
-## Low-quota user (10 TPS ceiling), aggressive start
+![The rate climbs from 20 to 100 in about 80 seconds and then stays close to it](charts/scenario_scaled_high_100.png)
 
-**Parameters:** true ceiling **10 TPS**, AIMD **initial 8,000**, **min 1**, **max 20,000**, **25,000** steps.
+Above 25 calls per second it climbs by a percentage, so a limit twice as high
+takes only 35 seconds longer to reach.
 
-![AIMD rate vs time for low-quota scenario](charts/scenario_low_quota_10.png)
+## Starting too high
 
-The first moves are dominated by **multiplicative decrease**: 8,000 → 4,000 → … until requests succeed without 429. The limiter then **hunts** around the true cap with the same **+1 / ×0.5** pattern, so the steady band is a **small band** above and below **10 TPS** (still bounded by **min**).
+The limit is 10 calls per second, and the limiter starts at 8,000. The y axis is
+logarithmic, so that both fit:
 
-**Takeaway:** If you **overestimate** a tenant’s quota, AIMD **pulls down** quickly at first (halving steps), then fine-tunes upward only as fast as additive increase allows. That matches “we started too high; the API told us to back off.”
+![The rate falls from 8,000 to 10 in about 25 seconds and then stays close to it](charts/scenario_low_quota_10.png)
 
-## Scaled scenarios (faster to simulate and test)
+It gets down in about 25 seconds, because it slows down at most twice per
+second. If the workers can keep up with such a rate, more than 25,000 calls are
+rejected in that time. Some APIs block clients for much less, so start low if
+you don't know the limit.
 
-Same logic with smaller numbers so CI stays cheap: **100 TPS** vs **10 TPS** ceilings, **5,000** steps, **max 500**.
+Starting at 200 takes about 12 seconds:
 
-### Discover high cap (true 100 TPS)
+![The rate falls from 200 to 10 in about 12 seconds and then stays close to it](charts/scenario_scaled_low_10.png)
 
-![Scaled high-cap run](charts/scenario_scaled_high_100.png)
+## Choosing settings
 
-### Discover low cap (true 10 TPS)
+- **Initial:** a rate the API surely allows. 10 is fine if you don't know,
+  unless the limit may be even lower.
+- **Max:** the highest rate you want, whatever the API allows.
+- **IncreaseFactor:** keep 1.02 for an API you don't know. 1.05 finds a new
+  limit in less than half the time, but more calls are rejected. Only use it if
+  the API doesn't block clients that hit its limit often. If it does, and you
+  have hundreds of calls open at once, use 1.005. It takes about 11 minutes from
+  10 to 1,000 instead of 4, but with 2% each step is so many calls that they can
+  get you blocked.
+- **BackoffFactor:** lower values keep further away from the limit. With 0.5,
+  the limiter uses only about three quarters of a limit per second. But with a
+  quota per minute it is only a little slower than 0.85, and often has only half
+  as many calls rejected.
 
-![Scaled low-cap run](charts/scenario_scaled_low_10.png)
-
-**Takeaway:** The **shape** matches the 10k/10 cases: **up-and-sawtooth** when the cap is high relative to the start, **down-and-sawtooth** when the cap is low.
-
-## Regenerating the charts
-
-`gencharts` is a small **nested Go module** (so the main `jorb` module does not pick up Gonum). Run it from that directory:
+## Drawing the charts again
 
 ```sh
 cd examples/aimd/gencharts && go run .
 ```
 
-Optional first argument: output directory (default: `../charts` when your working directory is `gencharts`). The code is under [`examples/aimd/gencharts`](gencharts/) and uses [Gonum Plot](https://gonum.org/v1/plot/) to render PNGs.
-
-## Related code
-
-- **Tests:** [`aimd_scenario_test.go`](../../aimd_scenario_test.go) — `TestAIMD_UnknownCap_*`
-- **Limiter:** [`ratelimit.go`](../../ratelimit.go) — `AIMDRateLimiter`, `Backoff`, `OnSuccess`
-- **Processor wiring:** [`processor_test.go`](../../processor_test.go) — `TestProcessor_AIMDBackoff`, `TestProcessor_AIMDWithMultipleJobs`
+[`gencharts`](gencharts/) is a Go module of its own, so that jorb doesn't depend
+on [Gonum Plot](https://gonum.org/v1/plot/). The same simulation runs as a test
+in [`aimd_scenario_test.go`](../../aimd_scenario_test.go).

@@ -69,8 +69,8 @@ func TestAIMDRateLimiter_WaitingWorkersFollowARise(t *testing.T) {
 	useBurst(t, lim)
 	results, _ := startWaiting(t, lim, workers)
 
-	// Raise the rate to 100 per second. It goes up by 1 per success, and at most once per second, so move the fake clock
-	// on each time.
+	// Raise the rate to 100 per second. With testAIMD's settings it goes up at most once per millisecond, so move the fake
+	// clock on each time.
 	for lim.Current() < 100 {
 		tickBetweenIncreases(clk)
 		lim.OnSuccess()
@@ -123,6 +123,7 @@ func TestProcessor_WaitingWorkersFollowACut(t *testing.T) {
 	lim := NewAIMDRateLimiterWithConfig(AIMDRateLimiterConfig{
 		Initial: 200, Min: 10, Max: 200,
 		IncreaseInterval:    time.Hour, // so that the rate stays low after the cut
+		BackoffFactor:       0.5,       // so that the few rejections below are enough to get to the minimum
 		DisableBackoffMerge: true,      // so that every rejection halves the rate, however fast they come
 	})
 	var calls atomic.Int64
