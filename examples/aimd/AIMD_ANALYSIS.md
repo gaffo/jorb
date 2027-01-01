@@ -33,15 +33,15 @@ takes only 35 seconds longer to reach.
 
 ## Starting too high
 
-The limit is 10 calls per second, and the limiter starts at 8,000. The y axis is
-logarithmic, so that both fit:
+The limit is 10 calls per second, and the limiter starts at 8,000. The y axis
+is logarithmic, so that both fit:
 
 ![The rate falls from 8,000 to 10 in about 25 seconds and then stays close to it](charts/scenario_low_quota_10.png)
 
 It gets down in about 25 seconds, because it slows down at most twice per
-second. If the workers can keep up with such a rate, more than 25,000 calls are
-rejected in that time. Some APIs block clients for much less, so start low if
-you don't know the limit.
+second. If the workers can keep up with such a rate, more than 25,000 calls
+are rejected in that time. Some APIs block clients for much less, so start low
+if you don't know the limit.
 
 Starting at 200 takes about 12 seconds:
 
@@ -69,6 +69,6 @@ Starting at 200 takes about 12 seconds:
 cd examples/aimd/gencharts && go run .
 ```
 
-[`gencharts`](gencharts/) is a Go module of its own, so that jorb doesn't depend
-on [Gonum Plot](https://gonum.org/v1/plot/). The same simulation runs as a test
-in [`aimd_scenario_test.go`](../../aimd_scenario_test.go).
+[`gencharts`](gencharts/) is a Go module of its own, so that jorb doesn't
+depend on [Gonum Plot](https://gonum.org/v1/plot/). The same simulation runs
+as a test in [`aimd_scenario_test.go`](../../aimd_scenario_test.go).
