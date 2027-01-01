@@ -197,7 +197,7 @@ Set a state's `RateLimit` to one of these:
 * **An adaptive limit (AIMD),** when you don't know the rate, when it changes, or when you can burst. It works to find a good throughput for you, within the bounds you give it. This also helps when the limit depends on where you run, like 10 per second in dev and 10k in prod.
 
 ```go
-RateLimit: jorb.NewAIMDRateLimiter(100, 10, 200), // start, min, max per second
+RateLimit: jorb.NewAIMDRateLimiter(10, 1, 1000), // start, min, max per second
 ```
 
 When the API turns you away, return a `RateLimitError` and the same state to try again:
@@ -206,15 +206,43 @@ When the API turns you away, return a `RateLimitError` and the same state to try
 return jc, jorb.TRIGGER_STATE_NEW, nil, &jorb.RateLimitError{Err: err}
 ```
 
+With a fixed limit, a `RateLimitError` is only recorded on the job.
+
 AIMD stands for Additive Increase, Multiplicative Decrease, but this one goes up
 by a percentage. Successful calls raise the rate by 2% a second, or by 0.5 calls
 per second if that is more, and each `RateLimitError` lowers it by 15%, at most
 once per 500ms. So it keeps testing the limit, and a few rejected calls are
 normal. It only climbs while you use at least half of the rate. The rate stays
 within the bounds, but a burst at the start or after a quiet moment can briefly
-go over it. You can tune this with
-[`NewAIMDRateLimiterWithConfig`](ratelimit.go). With a fixed limit, a
-`RateLimitError` is only recorded on the job.
+go over it.
+
+How to choose the settings:
+
+* **Start low** if you don't know the limit, because some APIs block programs
+  that go way over it. From 10 per second it takes about 2 minutes to get to
+  100, and 4 to 1,000. The rate isn't saved, so each time you start the program
+  it begins there again. Once you know the limit, start a bit below it.
+* **Max** is the highest rate you want, whatever the API allows. It's not your
+  guess at the API's limit, AIMD finds that by itself.
+* **Min** must be below the API's limit, or the limiter can't slow down enough.
+  1 per second is 60 per minute, so use less, like 0.1, if the quota is lower
+  than that.
+* **Concurrency** should be about the calls per second times the seconds per
+  call, plus some room. 50 calls per second that take 0.2 seconds each keep 10
+  jobs busy. With less than that, the jobs never get to the limit.
+* **Climb faster** with `IncreaseFactor: 1.05` if you know that the API doesn't
+  block you for hitting the limit often. It finds the limit in less than half
+  the time, but more calls are rejected.
+* **Climb slower** with `IncreaseFactor: 1.005` if the API does block for that,
+  and you have hundreds of calls open at once. With 2%, each step is then so
+  many calls that they can get you blocked. It takes about 11 minutes from 10
+  per second to 1,000.
+* **If the API has a quota per minute,** set `BackoffFactor: 0.5`, so that a
+  `RateLimitError` halves the rate. It's a little slower, but often only half as
+  many calls are rejected.
+
+The last three are settings of [`NewAIMDRateLimiterWithConfig`](ratelimit.go).
+[These charts](examples/aimd/AIMD_ANALYSIS.md) show how the rate moves.
 
 ## Timeouts
 It's a good idea to give each state its own timeout, because a git add should take a lot less time than a build.
@@ -397,7 +425,7 @@ ProcessPage:
 FetchFile:
   exec: fetchFile
   concurrency: 1
-  rateLimit: AIMD(10, 1, 500)  // start, min and max calls per second. You theorize that S3 lets you do up to 500
+  rateLimit: AIMD(10, 1, 500)  // start, min and max calls per second. 500 is just for safety, AIMD finds out what S3 allows
   terminal: false
 ```
 

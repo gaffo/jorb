@@ -67,7 +67,8 @@ func main() {
 		{
 			TriggerState: stateFetch,
 			Exec:         fetchPrice,
-			Concurrency:  5,
+			// A call takes about 0.2 seconds, so 10 jobs at the same time can make up to 50 calls per second.
+			Concurrency: 10,
 			// Start at 20 calls per second, and stay between 1 and 50.
 			RateLimit: jorb.NewAIMDRateLimiter(20, 1, 50),
 		},
