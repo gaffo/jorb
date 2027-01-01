@@ -95,11 +95,18 @@ func main() {
 			// The function that does the work. It is called once per job, and again each time it sends the
 			// job back to this state.
 			Exec: runPrompt,
-			// How many jobs in this state can run at the same time.
-			Concurrency: 32,
+			// How many jobs in this state can run at the same time. You need about the calls per second times
+			// the seconds per call, plus some room. Here that is 60 x 0.05 = 3. A real model takes seconds per
+			// call, so it needs many more.
+			Concurrency: 10,
 			// How many calls per second all those jobs make together. This limiter starts at 20 and finds
-			// the API's real limit from there, but stays between 1 and 200.
-			RateLimit: jorb.NewAIMDRateLimiter(20, 1, 200),
+			// the API's real limit from there, but stays between 1 and 200. It climbs by 5% a second instead
+			// of the usual 2%, because this API doesn't block programs that hit its limit often. A real one may do
+			// that, so remove IncreaseFactor if you use one. If it has a quota per minute, a BackoffFactor of 0.5
+			// gets fewer calls rejected.
+			RateLimit: jorb.NewAIMDRateLimiterWithConfig(jorb.AIMDRateLimiterConfig{
+				Initial: 20, Min: 1, Max: 200, IncreaseFactor: 1.05,
+			}),
 			// How long one call may take, and the state for jobs that take longer.
 			Timeout: &jorb.Timeout{Duration: time.Minute, FailState: stateRunPromptTimeout},
 		},
